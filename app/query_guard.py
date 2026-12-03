@@ -19,10 +19,13 @@ QUERY_GUARD_ENABLED=false turns every function here into a pass-through (the rev
 """
 
 import html
+import os
 import re
+import sys
+import traceback
 import unicodedata
 from functools import lru_cache
-from typing import List, NamedTuple
+from typing import List, NamedTuple, Optional
 
 # Read as cfg.X: evals flip cfg.QUERY_GUARD_ENABLED / cfg.MAX_INTENTS at runtime
 import app.config as cfg
@@ -38,6 +41,9 @@ MAX_LISTING_CHARS = 1000
 MAX_REASON_CHARS = 600
 # Constraint values are pasted into the rerank prompt; a real query states a handful
 MAX_CONSTRAINTS = 8
+# A meal plan's meal name (2026-12-01) is a dish name ("Spinach and feta omelette");
+# a longer one is prose
+MAX_MEAL_NAME_CHARS = 80
 # sanitize_query re-runs on its own output until it stops changing; a real query
 # settles in 2 passes, so hitting this bound means something adversarial
 _MAX_PASSES = 16
@@ -517,6 +523,34 @@ def screen_phrases(phrases: List[str], prompt_head: str, clean_query: str,
     return cap_intents(kept, dropped) if cap else kept
 
 
+def screen_names(names: List[str], prompt_head: str, clean_query: str, dropped: list,
+                 limit: int = MAX_MEAL_NAME_CHARS) -> List[Optional[str]]:
+    """Model-written NAMES shown to the shopper (a meal plan's meal names), ALIGNED with
+    `names`: the clipped name, or None where it must not be shown -- the caller drops
+    that item, not a neighbour. The checks are screen_phrases' (markup, links,
+    instruction markers, a prompt recital alone or together); reasons go to `dropped`
+    with a 'name_' prefix (flag names only: safety.md)."""
+    if not cfg.QUERY_GUARD_ENABLED:
+        return list(names)
+    out: List[Optional[str]] = []
+    for name in names:
+        clipped = _clip(name, limit)
+        if clipped != name:
+            dropped.append("name_clipped")
+        reason = phrase_problem(clipped, prompt_head, clean_query)
+        if reason:
+            dropped.append("name_" + reason)
+            out.append(None)
+        else:
+            out.append(clipped)
+    kept = [i for i, name in enumerate(out) if name is not None]
+    owners = _recital_owners([out[i] for i in kept], prompt_head, clean_query)
+    dropped.extend(["name_prompt_leak"] * len(owners))
+    for j in owners:
+        out[kept[j]] = None
+    return out
+
+
 def screen_constraints(constraints: List[dict], prompt_head: str, clean_query: str,
                        dropped: list) -> List[dict]:
     """Constraint values are pasted into the RERANK prompt: drop instruction-shaped ones."""
@@ -554,6 +588,495 @@ def describe(signals, dropped) -> str:
 _QUOTED_REPLY = re.compile(r"(invalid JSON)\s*:.*", re.DOTALL)
 
 
-def error_detail(exc: Exception) -> str:
-    """errors[].detail / log text for a failed LLM stage, never the model's reply."""
-    return _QUOTED_REPLY.sub(r"\1 (reply withheld)", str(exc))[:200]
+# ------------------------------------------------------------------ error text
+# errors[].detail, /healthz, a 500's detail and log lines carry exception TYPES, flags,
+# counts and codes only (safety.md). A provider's own message is none of those: a Groq
+# 429 names the organisation ("in organization `org_...`") and links its billing page,
+# an OpenAI 401 echoes a masked key fragment, a Databricks error the workspace host, a
+# user's email or a principal id, a Gemini 429 the consumer project. One reached the
+# translator's warning in a live run (2026-12-01). So a provider's exception is
+# summarised from its STRUCTURED fields (status, error type, code), never str(exc), and
+# every message the repo itself wrote still goes through redact(). Not behind the kill
+# switch, like _QUOTED_REPLY: a logging rule, not part of the injection guard.
+MAX_ERROR_DETAIL_CHARS = 200
+
+# Characters that end a token for redact(): whitespace, quotes, brackets, separators.
+# Identifiers never contain them, so each rule below reads one token at a time
+_TOKEN_RE = re.compile(r"[^\s'\"`,;()\[\]{}<>|]+")
+# Every rule is linear: a run is only ever entered at its start (a negative lookbehind on
+# the run's own class) and quantifiers are not nested, so a 20K-char adversarial text
+# costs one pass per rule (tests/test_error_detail.py times it)
+_URL_RE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])[a-z][a-z0-9+.\-]{1,15}://[^\s'\"`<>()\[\]{}|,]*")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/\-]+=*)")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(api[-_ ]?key|x-api-key|api[-_]?token|access[-_ ]?token|refresh[-_ ]?token"
+    r"|id[-_]?token|client[-_ ]?secret|secret|password|passwd|authorization)"
+    r"(\s{0,3}['\"]?\s{0,3}[:=]\s{0,3}['\"]?\s{0,3})([^\s'\"`,;()\[\]{}<>|]+)")
+# A named id: "request_id: req_01...", "'x-request-id': 'abc-123'", "client_id=<uuid>",
+# "organization 123456", "user 1234567890123456" -- the value only when it has a digit or
+# an @, so "user does not have", "request id missing" keep their words. A NAME key with an
+# explicit ':' or '=' ("username=jdoe", "principal_name: cas-app-sp") loses any value
+_ID_KV_RE = re.compile(
+    r"(?i)\b((?:x-)?request[-_ ]?id|requestid|trace[-_ ]?id|correlation[-_ ]?id"
+    r"|client[-_ ]?id|principal[-_ ]?id|application[-_ ]?id|app[-_ ]?id|workspace[-_ ]?id"
+    r"|account[-_ ]?id|tenant[-_ ]?id|subscription[-_ ]?id|org(?:ani[sz]ation)?[-_ ]?id"
+    r"|project[-_ ]?id|user[-_ ]?id|user[-_ ]?name|username|principal[-_ ]?name"
+    r"|display[-_ ]?name|organi[sz]ation|workspace"
+    r"|account|tenant|subscription|principal|project|user)\b"
+    r"(\s{0,3}['\"`]?\s{0,3}[:=]?\s{0,3}['\"`]?\s{0,3})([A-Za-z0-9][A-Za-z0-9_.:@\-]{2,127})")
+_NAME_KEY_RE = re.compile(r"(?i)(?:user|principal|display)[-_ ]?name")
+# "jane.doe@example.com", and URL-encoded in a path ("/Workspace/Users/jane.doe%40example.com")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+(?:@|%40)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*"
+    r"\.[A-Za-z]{2,}(?![A-Za-z0-9\-])")
+# Databricks / Azure / cloud workspace hosts (adb-<workspace id>.<n>.azuredatabricks.net,
+# the regional SDK host, an Azure OpenAI / AI services resource, an API Management
+# gateway, an Entra tenant domain, a storage account)
+_HOST_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.\-])(?:adb-\d{6,}(?:\.[A-Za-z0-9\-]+)*"
+    r"|[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.(?:azuredatabricks\.net|cloud\.databricks\.com"
+    r"|gcp\.databricks\.com|databricks\.azure\.(?:cn|us)|openai\.azure\.com"
+    r"|cognitiveservices\.azure\.com|services\.ai\.azure\.com|azure-api\.net"
+    r"|onmicrosoft\.com|core\.windows\.net|amazonaws\.com)(?![A-Za-z0-9\-]))(?::\d+)?")
+# Key and token prefixes; the rest must look like a secret (_key_sub), so "sk-learn"
+# stays a word. OpenAI's "Incorrect API key provided: sk-proj-****abcd" loses the fragment
+_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(sk-|gsk_|xai-|AIza|dapi|ya29\.|eyJ|ghp_|github_pat_|hf_"
+    r"|xox[abprs]-|AKIA|ASIA)([A-Za-z0-9_\-.*/+=]*)")
+_MASKED_RE = re.compile(r"(?<![A-Za-z0-9_\-*])[A-Za-z0-9_\-]*\*{3,}[A-Za-z0-9_\-*]*")
+# Provider object ids: org_..., proj_..., req_..., user-..., chatcmpl-..., resp_... (any case:
+# "ORG_01HX..." too)
+_PREFIXED_ID_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_\-])(org|proj|req|user|sess|chatcmpl|resp)([-_])([A-Za-z0-9_\-]{3,})")
+_GCP_PROJECT_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])(projects/)([^/]+)")
+_UUID_RE = re.compile(
+    r"(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])")
+# A Databricks cluster id ("0601-182128-dcbte59m")
+_CLUSTER_ID_RE = re.compile(r"(?<![A-Za-z0-9])\d{4}-\d{6}-[a-z0-9]{8}(?![A-Za-z0-9])")
+_ALNUM_RUN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{10,}(?![A-Za-z0-9])")
+_HEX_RE = re.compile(r"(?i)[0-9a-f]+")
+_PLACEHOLDER = {"org": "<org>", "proj": "<project>"}
+
+
+def _has_digit(s: str) -> bool:
+    return any(c.isdigit() for c in s)
+
+
+def _url_sub(m: "re.Match") -> str:
+    url = m.group(0)
+    core = url.rstrip(".:;!?")
+    return "<url>" + url[len(core):]   # a sentence's full stop is not part of the URL
+
+
+def _mixed_case(s: str) -> bool:
+    # an upper-case letter after a lower-case one: base64 / random ("dXNlcjpwYXNz"), not a word
+    return any(a.islower() and b.isupper() for a, b in zip(s, s[1:]))
+
+
+def _auth_sub(m: "re.Match") -> str:
+    token = m.group(3)
+    # 8+ chars, so a product line's "Basic 3/4 Sleeve" / "Basic 2019" keeps its words
+    if len(token) >= 8 and (_has_digit(token) or len(token) >= 20 or _mixed_case(token)):
+        return m.group(1) + m.group(2) + "<key>"
+    return m.group(0)               # "Bearer authentication", "basic plan"
+
+
+def _secret_kv_sub(m: "re.Match") -> str:
+    if m.group(3).lower() in {"bearer", "basic"}:
+        return m.group(0)           # its token is _AUTH_SCHEME_RE's
+    return m.group(1) + m.group(2) + "<key>"
+
+
+def _id_kv_sub(m: "re.Match") -> str:
+    value = m.group(3)
+    if (_has_digit(value) or "@" in value
+            or (_NAME_KEY_RE.fullmatch(m.group(1)) and ("=" in m.group(2) or ":" in m.group(2)))):
+        return m.group(1) + m.group(2) + "<id>"
+    return m.group(0)
+
+
+def _key_sub(m: "re.Match") -> str:
+    prefix, rest = m.group(1), m.group(2).rstrip(".")
+    trail = m.group(2)[len(rest):]      # a sentence's full stop is not part of the key
+    if "*" in rest or "..." in rest:
+        # a masked fragment, "sk-proj-****abcd" or "sk-ant-...AbCd": any prefix
+        secret = len(rest.replace("*", "").replace(".", "")) >= 1
+    elif prefix == "sk-":
+        secret = len(rest) >= 16 or (len(rest) >= 3 and (_has_digit(rest) or "*" in rest))
+    elif prefix in {"AKIA", "ASIA"}:
+        secret = len(rest) >= 12 and rest.isalnum() and rest.upper() == rest
+    else:
+        secret = len(rest) >= 16
+    return "<key>" + trail if secret else m.group(0)
+
+
+def _masked_sub(m: "re.Match") -> str:
+    return "<key>" if any(c.isalnum() for c in m.group(0)) else m.group(0)
+
+
+def _prefixed_id_sub(m: "re.Match") -> str:
+    prefix, rest = m.group(1).lower(), m.group(3)
+    # org / proj ids are long random strings; "org-wide" is a word, "org_01hz..." an id
+    if _has_digit(rest) or (prefix in _PLACEHOLDER and len(rest) >= 12):
+        return _PLACEHOLDER.get(prefix, "<id>")
+    return m.group(0)
+
+
+def _alnum_run_sub(m: "re.Match") -> str:
+    run = m.group(0)
+    if run.isdigit():               # >= 10 digits: a project / workspace / user number
+        return "<id>"
+    if len(run) >= 24 and _has_digit(run):
+        return "<id>"               # an opaque token (hex digest, request id, base62 key)
+    if len(run) >= 16 and _HEX_RE.fullmatch(run) and not run.isalpha():
+        return "<id>"               # a hex id: a SQL warehouse ("abcdef1234567890")
+    return m.group(0)               # a long word, a short code, a model-name segment
+
+
+def _redact_token(tok: str) -> str:
+    if len(tok) < 4:
+        return tok                  # nothing below matches fewer characters ("a***")
+    if "@" in tok or "%40" in tok:
+        tok = _EMAIL_RE.sub("<email>", tok)
+    tok = _HOST_RE.sub("<host>", tok)
+    tok = _KEY_RE.sub(_key_sub, tok)
+    if "***" in tok:
+        tok = _MASKED_RE.sub(_masked_sub, tok)
+    tok = _PREFIXED_ID_RE.sub(_prefixed_id_sub, tok)
+    tok = _GCP_PROJECT_RE.sub(r"\1<id>", tok)
+    tok = _UUID_RE.sub("<id>", tok)
+    tok = _CLUSTER_ID_RE.sub("<id>", tok)
+    return _ALNUM_RUN_RE.sub(_alnum_run_sub, tok)
+
+
+def redact(text) -> str:
+    """`text` without account and secret identifiers, each replaced by a short typed
+    placeholder: URLs (<url>), workspace / cloud hosts (<host>), emails (<email>), API
+    keys, tokens and masked key fragments (<key>), organisation and project ids (<org>,
+    <project>), request / principal / user ids, GCP project numbers, UUIDs, digit runs
+    of 10+ and opaque letter-and-digit runs of 24+ (<id>). Model names ("qwen/qwen3.8-27b",
+    "databricks-qwen3-next-80b-a3b-instruct", "system.ai.gte-large-en"), the repo's own
+    messages, guard flags and ordinary words pass unchanged; redact(redact(x)) ==
+    redact(x). English-only and hand-maintained, like the guard: a new provider id or key
+    format goes here AND in tests/test_error_detail.py. Linear time, no I/O."""
+    if not text:
+        return "" if text is None else str(text)
+    # URLs first (a host or id inside one goes with it), secrets by their key before the
+    # tokens, the named ids last: a value a token rule already replaced stays as it is
+    text = _URL_RE.sub(_url_sub, str(text))
+    text = _AUTH_SCHEME_RE.sub(_auth_sub, text)
+    text = _SECRET_KV_RE.sub(_secret_kv_sub, text)
+    text = _TOKEN_RE.sub(lambda m: _redact_token(m.group(0)), text)
+    return _ID_KV_RE.sub(_id_kv_sub, text)
+
+
+_SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+
+
+def safe_token(value) -> Optional[str]:
+    """`value` as a short code fit for errors[] and logs, else None: letters, digits and
+    _ . - only (1-64 chars) and nothing redact() would change ("rate_limit_exceeded",
+    "PERMISSION_DENIED", "429"; never "org_01hx..." or a sentence)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if _SAFE_TOKEN_RE.fullmatch(value) and redact(value) == value else None
+
+
+_CODE_WORD_RE = re.compile(r"[A-Za-z](?:[A-Za-z_.\-]{0,62}[A-Za-z])?")
+
+
+def safe_code(value) -> Optional[str]:
+    """A provider's error code, type or status fit for errors[] and logs, else None: a
+    number (an HTTP status) or a WORD -- letters and _ . - with no digit
+    ("rate_limit_exceeded", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED"). Real codes are
+    enums; letters mixed with digits in a code field ("ORG01HZQ7C3", "10.20.30.40") are
+    more likely an id than an enum, so they are dropped like a sentence."""
+    token = safe_token(value)
+    if token is None or token.isdigit():
+        return token
+    return token if _CODE_WORD_RE.fullmatch(token) else None
+
+
+# An installed package's folder: a frame there is a third party's code
+_PACKAGE_DIRS = frozenset({"site-packages", "dist-packages"})
+_APP_DIR = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _in_app(path: str) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(path)).startswith(_APP_DIR + os.sep)
+    except (TypeError, ValueError):
+        return False
+
+
+def _in_package(path: str) -> bool:
+    return any(part in _PACKAGE_DIRS for part in re.split(r"[\\/]", str(path).lower()))
+
+
+def _raised_in_a_package(exc: BaseException) -> bool:
+    """Whether a frame of an installed package lies between the repo's innermost frame and
+    the raise. A built-in raised there carries that package's text: databricks-sdk raises
+    plain ValueError / NotImplementedError with the identity provider's reply or its Config
+    (host, client id, username). A built-in the repo raised (even inside a callback a
+    package calls) or the standard library raised for the repo stays the repo's."""
+    files = [f.f_code.co_filename
+             for f, _ in traceback.walk_tb(getattr(exc, "__traceback__", None))]
+    last_app = max((i for i, path in enumerate(files) if _in_app(path)), default=-1)
+    return any(_in_package(path) for path in files[last_app + 1:])
+
+
+def _is_own(exc: BaseException) -> bool:
+    """Raised by the repo (a class defined under app.*) or a Python built-in / standard
+    library class (TypeError, TimeoutError, json.JSONDecodeError, sqlite3.Error ...) that
+    was not raised inside an installed package: its message is ours or Python's, so it is
+    shown, redacted. Any other class (openai, anthropic, google, httpx, requests,
+    databricks, mlflow, grpc, a test's fake ...) is a provider's, whose message is theirs,
+    and so is a built-in raised from a package's frame (_raised_in_a_package). By the
+    class's own module, not isinstance: databricks-sdk's errors subclass IOError and
+    requests' subclass OSError."""
+    root = (getattr(type(exc), "__module__", None) or "").split(".", 1)[0]
+    if root == "app":
+        return True
+    if root == "builtins" or root in getattr(sys, "stdlib_module_names", ()):
+        return not _raised_in_a_package(exc)
+    return False
+
+
+def _attr(obj, name):
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001 -- a property that raises (httpx's .request) is absent
+        return None
+
+
+def _status_of(exc) -> Optional[int]:
+    """The HTTP status a provider's exception carries, from its fields only."""
+    for value in (_attr(exc, "status_code"), _attr(exc, "http_status"), _attr(exc, "code"),
+                  _attr(exc, "status"), _attr(_attr(exc, "response"), "status_code")):
+        if isinstance(value, str) and value.isdigit() and len(value) == 3:
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+            return value
+    return None
+
+
+def _is_numeric(value) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, str) and value.strip().isdigit())
+
+
+# What an operator needs from a provider's message, read against CLOSED vocabularies, so
+# only these constants (or letters assembled from them) are ever emitted -- never the
+# message itself. Each rule is linear; the message is read up to _MESSAGE_CHARS.
+_MESSAGE_CHARS = 2000
+# The rate-limit window: Groq's "(TPM)" / "(TPD)", else the words ("Exceeded workspace input
+# tokens per minute rate limit", Gemini's "requests per minute")
+_LIMIT_WINDOW_RE = re.compile(r"\((TPM|TPD|RPM|RPD|ITPM|OTPM|ASH|ASD)\)")
+_LIMIT_WORDS_RE = re.compile(
+    r"(?i)\b(?:(input|output) )?(tokens|requests) per (minute|hour|day)\b")
+# Gemini's QuotaFailure quotaId ("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+_QUOTA_PER_RE = re.compile(r"Per(Minute|Hour|Day)")
+# A Databricks / Unity Catalog grant the identity lacks ("User ... does not have USE SCHEMA
+# on Schema 'dev.cas'", "... does not have CAN QUERY on serving endpoint ...")
+_PRIVILEGE_RE = re.compile(
+    r"(?i)\bdoes not have (?:the )?(?:required )?(USE CATALOG|USE SCHEMA|SELECT|READ VOLUME"
+    r"|WRITE VOLUME|EXECUTE|MODIFY|CAN[ _]QUERY|CAN[ _]USE|CAN[ _]MANAGE|CAN[ _]VIEW"
+    r"|CAN[ _]READ|MANAGE)\b(?: (?:privilege|permission)s?)?(?: on (catalog|schema|table"
+    r"|volume|function|serving endpoint|endpoint|index|model)\b)?")
+# Known refusals (Unity Gateway enforcement, 2026-11-13; the params Databricks and Claude
+# endpoints refuse: llm_client's _NO_JSON_MODE / _NO_TEMPERATURE fallbacks)
+_HINT_RES = (
+    (re.compile(r"(?i)please use unity gateway"), "unity_gateway_required"),
+    (re.compile(r"(?i)json_object[^.\n]{0,40}not supported"), "json_mode_unsupported"),
+    (re.compile(r"(?i)does not support the temperature"), "temperature_unsupported"),
+    (re.compile(r"(?i)has been decommissioned"), "model_decommissioned"),
+    (re.compile(r"(?i)context length|maximum context|too many tokens"), "context_length"),
+)
+_UNKNOWN_FIELD_RE = re.compile(
+    r"(?i)unknown field\W{0,3}(seed|temperature|response_format|reasoning_format"
+    r"|max_tokens|max_completion_tokens|extra_body)\b")
+
+
+def _window_label(direction, kind, per) -> str:
+    """"ITPM", "TPD", "RPM" ...: built from fixed letters only."""
+    return ((direction or "")[:1].upper() + ("T" if kind.lower().startswith("t") else "R")
+            + "P" + per[:1].upper())
+
+
+def _message_of(exc, flat: dict, nested: dict) -> str:
+    """The provider's message, for the closed vocabularies above only (never emitted)."""
+    for value in (nested.get("message"), flat.get("message"), _attr(exc, "message")):
+        if isinstance(value, str) and value:
+            return value[:_MESSAGE_CHARS]
+    args = getattr(exc, "args", None) or ()
+    return args[0][:_MESSAGE_CHARS] if args and isinstance(args[0], str) else ""
+
+
+def _quota_window(exc, nested: dict) -> Optional[str]:
+    """google-genai: the window of the first QuotaFailure violation's quotaId."""
+    details = nested.get("details")
+    if details is None:
+        details = _attr(exc, "details")
+        if isinstance(details, dict):
+            inner = details.get("error") if isinstance(details.get("error"), dict) else details
+            details = inner.get("details")
+    if not isinstance(details, list):
+        return None
+    for detail in details[:8]:
+        violations = detail.get("violations") if isinstance(detail, dict) else None
+        for violation in (violations if isinstance(violations, list) else [])[:8]:
+            quota = violation.get("quotaId") if isinstance(violation, dict) else None
+            quota = quota[:200] if isinstance(quota, str) else ""
+            per = _QUOTA_PER_RE.search(quota)
+            if not per:
+                continue
+            kind = "Tokens" if "Tokens" in quota else "Requests" if "Requests" in quota else None
+            if kind is None:
+                return "per_" + per.group(1).lower()
+            direction = ("Input" if "InputTokens" in quota
+                         else "Output" if "OutputTokens" in quota else None)
+            return _window_label(direction, kind, per.group(1))
+    return None
+
+
+def _cause_chain(exc: BaseException, depth: int = 4) -> str:
+    """"ConnectError < gaierror": the class names under a status-less failure (DNS vs
+    refused vs TLS, connect vs read timeout). Class names only, never their messages."""
+    names, seen, cur = [], {id(exc)}, exc
+    for _ in range(depth):
+        nxt = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+        if nxt is None or id(nxt) in seen:
+            break
+        seen.add(id(nxt))
+        name = safe_token(type(nxt).__name__)
+        if name and (not names or names[-1] != name):
+            names.append(name)
+        cur = nxt
+    return " < ".join(names)
+
+
+def _provider_summary(exc: BaseException) -> str:
+    """"RateLimitError: HTTP 429 (type tokens, code rate_limit_exceeded, limit TPM)" from
+    the exception's structured fields: never str(exc), the response text or a header but
+    retry-after. Each value is kept only as a safe_code(); what is read from the message
+    (the limit window, a missing grant, a known refusal) is a constant of a closed list."""
+    name = safe_token(type(exc).__name__) or "Error"
+    status = _status_of(exc)
+    body = _attr(exc, "body")
+    flat = body if isinstance(body, dict) else {}
+    nested = flat.get("error") if isinstance(flat.get("error"), dict) else {}
+    fields: dict = {}
+    # Databricks serving / Unity Gateway replies are a flat {"error_code", "message"}: the
+    # openai SDK keeps it as .body and leaves .code / .type None
+    for label, value in (
+            ("type", nested.get("type")), ("type", flat.get("type")), ("type", _attr(exc, "type")),
+            ("code", nested.get("code")), ("code", flat.get("code")), ("code", _attr(exc, "code")),
+            ("code", nested.get("error_code")), ("code", flat.get("error_code")),
+            ("code", _attr(exc, "error_code")),
+            ("status", nested.get("status")), ("status", _attr(exc, "status"))):
+        if label in fields or _is_numeric(value):
+            continue                # the first safe value per label; a number is the status
+        token = safe_code(value)
+        if token:
+            fields[label] = token
+    message = _message_of(exc, flat, nested)
+    privilege = _PRIVILEGE_RE.search(message)
+    if privilege:
+        fields["missing"] = re.sub(r"[ _]+", "_", privilege.group(1).upper())
+        if privilege.group(2):
+            fields["on"] = re.sub(r" +", "_", privilege.group(2).lower())
+    window = _LIMIT_WINDOW_RE.search(message)
+    words = None if window else _LIMIT_WORDS_RE.search(message)
+    limit = (window.group(1) if window
+             else _window_label(*words.groups()) if words
+             else _quota_window(exc, nested))
+    if limit:
+        fields["limit"] = limit
+    hints = [label for rx, label in _HINT_RES if rx.search(message)]
+    unknown = _UNKNOWN_FIELD_RE.search(message)
+    if unknown:
+        hints.append("unknown_field_" + unknown.group(1).lower())
+    hints = [h for h in dict.fromkeys(hints) if h != fields.get("code")]
+    if hints:
+        fields["hint"] = "+".join(hints)
+    headers = _attr(_attr(exc, "response"), "headers")
+    retry = _attr(exc, "retry_after_secs")
+    if retry is None and headers is not None:
+        try:
+            retry = headers.get("retry-after")
+        except Exception:  # noqa: BLE001 -- not a mapping: no retry-after
+            retry = None
+    retry = str(retry).strip() if isinstance(retry, (int, float, str)) else ""
+    if re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", retry):
+        fields["retry_after"] = retry + "s"
+    if status is None:
+        chain = _cause_chain(exc)
+        if chain:
+            fields["cause"] = chain
+    head = f"{name}: HTTP {status}" if status else name
+    tail = ", ".join(f"{k} {v}" for k, v in fields.items())
+    return head + (f" ({tail})" if tail else "")
+
+
+# error_detail reads at most this much of a message: redact() is linear, but a megabyte of
+# text is still a megabyte. The cut never splits a token (half an email or a host matches
+# no rule): a token running past it is dropped whole
+_READ_CHARS = 4000
+_TOKEN_TAIL_RE = re.compile(r"[^\s'\"`,;()\[\]{}<>|]*")
+
+
+def _bounded(text: str) -> str:
+    if len(text) <= _READ_CHARS:
+        return text
+    head = text[:_READ_CHARS]
+    if _TOKEN_RE.match(text, _READ_CHARS):             # the cut fell inside a token
+        partial = _TOKEN_TAIL_RE.match(head[::-1]).end()   # anchored at the end: linear
+        head = head[:len(head) - partial]
+    return head
+
+
+def error_detail(exc: BaseException) -> str:
+    """errors[].detail / log / /healthz text for a failure: never the model's reply, never
+    a provider's message, never an account id, host, key or email (safety.md).
+
+    The repo's own exceptions and Python's: their message, the quoted reply withheld,
+    redact()ed, at most MAX_ERROR_DETAIL_CHARS ("boom 503", "LLM returned invalid JSON
+    (reply withheld)"). A provider's (openai, anthropic, google-genai, httpx, databricks-sdk,
+    mlflow ...) and a built-in raised inside one: _provider_summary(), e.g.
+    "RateLimitError: HTTP 429 (type tokens, code rate_limit_exceeded, limit TPM)",
+    "PermissionDeniedError: HTTP 403 (code PERMISSION_DENIED, hint unity_gateway_required)",
+    "APIConnectionError (cause ConnectError < gaierror)"."""
+    if not _is_own(exc):
+        return _provider_summary(exc)[:MAX_ERROR_DETAIL_CHARS]
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 -- a broken __str__ is reported by its type
+        return safe_token(type(exc).__name__) or "Error"
+    # Withhold first (the reply can be long), bound what redact() reads, cap what it leaves
+    text = _bounded(_QUOTED_REPLY.sub(r"\1 (reply withheld)", text))
+    return redact(text)[:MAX_ERROR_DETAIL_CHARS]
+
+
+def error_label(exc: BaseException, detail: Optional[str] = None) -> str:
+    """"<Type>: <error_detail>" for a log line, /healthz or a 500's detail. A provider's
+    summary already opens with its type, so it is not repeated."""
+    name = safe_token(type(exc).__name__) or "Error"
+    detail = error_detail(exc) if detail is None else detail
+    if not detail or detail == name or detail.startswith((name + ":", name + " (")):
+        return detail or name
+    return f"{name}: {detail}"
+
+
+def error_where(exc: BaseException, limit: int = 6) -> str:
+    """Where `exc` was raised: its innermost `limit` frames as "file.py:line function",
+    outermost first, joined by " > ". For a log line that replaced logger.exception():
+    a traceback's last line is str(exc). No message, no source line, no I/O."""
+    frames = [(f.f_code.co_filename, lineno, f.f_code.co_name)
+              for f, lineno in traceback.walk_tb(getattr(exc, "__traceback__", None))]
+    return " > ".join(f"{os.path.basename(path)}:{lineno} {func}"
+                      for path, lineno, func in frames[-limit:]) or "?"

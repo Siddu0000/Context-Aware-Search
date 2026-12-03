@@ -248,6 +248,198 @@ def test_intents_that_name_the_device():
     assert dr.names_device("lightweight laptop", "laptop")
 
 
+# ------------------------------------------------------------------ intents as listings
+# 2026-12-01 (the 2026-11-26 review: E2 "I need a smartphone with a great camera and
+# battery life for travelling, but I don't want a flagship-priced phone" still showed
+# digital cameras). main._intents_name_device reads a translator INTENT as a listing
+# (names_device_intent): the phrasings of the e2_trace study (59 intents a translator might
+# write for E2, measured with the strict reader: 31 passed, 28 failed). Every one naming
+# the phone now reads as the phone -- the 31 the strict reader passed, the specs after the
+# noun with no connector (camera / battery: a camera ask, a battery accessory ask before),
+# a listing separator, a positioning word after the noun, a bare model line -- while the
+# ones that ask for something else still do not.
+PHONE_INTENTS = [
+    # the strict reader passed these (a connector after the noun, or the specs before it)
+    "mid-range smartphone with excellent camera", "affordable phone with long battery life",
+    "smartphone with good camera under $400", "phone with great camera",
+    "android phone with high-resolution camera", "camera phone with long battery life",
+    "smartphone with long battery life for travel",
+    "mid-range android smartphone with 48MP camera and 5000mAh battery",
+    "budget smartphone with triple camera", "unlocked smartphone with dual sim for travel",
+    "smartphone for travel with good camera", "best camera phone under $500",
+    "budget camera phone", "affordable mid-range smartphone", "mid-range android phone",
+    "unlocked dual sim smartphone", "rugged travel smartphone", "long battery life smartphone",
+    "high-resolution camera smartphone", "smartphone 6.5 inch 128gb", "unlocked smartphone 128gb",
+    "smartphone unlocked renewed", "cell phone with best camera", "cellphone with long battery",
+    "mobile phone with good camera", "budget 5G phone", "5G smartphone with great camera",
+    "non-flagship smartphone", "value smartphone", "smartphone or camera phone", "iPhone SE",
+    # ... and failed: specs after the noun with no connector
+    "unlocked smartphone 48MP camera", "unlocked android smartphone 5000mAh battery 48MP camera",
+    "smartphone great camera", "smartphone 108MP camera", "travel smartphone long battery",
+    "smartphone long battery life", "smartphone 5000mAh battery",
+    "mid-range smartphone great camera long battery",
+    "budget smartphone high-quality camera", "affordable unlocked smartphone long battery life travel",
+    "mid-range android phone great camera long battery", "smartphone 48mp camera for travel",
+    # a listing separator after the noun
+    "mid-range smartphone - long battery life", "smartphone (long battery life)",
+    "smartphone, great camera, long battery", "smartphone: great camera and long battery",
+    # a positioning or setting word after the noun
+    "smartphone budget", "smartphone mid-range", "smartphone affordable", "smartphone travel",
+    # a model line with no family noun
+    "Google Pixel 7a", "Samsung Galaxy A54 unlocked", "Motorola Moto G Power", "OnePlus Nord",
+    "Samsung Galaxy A54 5G, 128GB, triple camera",
+]
+NOT_PHONE_INTENTS = [
+    # the strict reader is right on these: another product (a camera, a battery pack, a
+    # charger, a lens kit, a tripod) or a coordination with another device
+    "camera for travel", "compact travel camera", "phone battery pack",
+    "portable charger for phone", "smartphone camera lens kit", "phone tripod for travel",
+    "phone camera", "smartphone and camera",
+    # other families' collisions and accessory asks
+    "dishwasher tablets", "electrolyte tablets", "apple watch band", "watch winder",
+    # a phone line's other products, a tablet named "Note 10.1", an owner, an accessory
+    "galaxy watch 5", "oneplus buds pro", "pixel buds", "galaxy tab s8",
+    "galaxy note 10.1 tablet", "fix my galaxy s9 screen", "galaxy s10 case", "phone screen",
+    "phone screen protector", "smartphone wireless charging stand", "moto guzzi jacket",
+    # 2026-12-01 review: another product after a listing separator -- an accessory, a
+    # repair kit, another family's device -- is no phone listing
+    "smartphone | screen protector", "smartphone: case", "smartphone - repair kit",
+    "smartphone (with repair kit)", "smartphone, smartwatch",
+    "smartphone, 6.5 inch screen protector", "smartphone, camera lens kit",
+]
+# (intent, family, names it as a listing): every family, not only the phone
+OTHER_INTENTS = [
+    ("laptop 16gb ram", "laptop", True), ("laptop 15.6 inch, 512gb ssd", "laptop", True),
+    ("laptop 512gb ssd", "laptop", True), ("16gb laptop ram", "laptop", False),
+    ("laptop ram 16gb", "laptop", False), ("laptop sleeve 13 inch", "laptop", False),
+    ("headphones, noise cancelling", "headphones", True),
+    ("wireless earbuds - long battery life", "headphones", True),
+    ("bluetooth speaker, waterproof", "speaker", True),
+    ("portable bluetooth speaker long battery life", "speaker", True),
+    ("kids tablet 32gb, parental controls", "tablet", True),
+    ("tablet for kids (10 inch)", "tablet", True),
+    ("vlogging camera, flip screen", "camera", True),
+    ("camera 20mp long battery", "camera", True), ("great camera", "camera", True),
+    ("camera bag, waterproof", "camera", False),
+    ("smartwatch, heart rate monitor", "watch", True),
+    ("mens automatic watch - leather strap", "watch", True),
+    ("apple watch band", "watch", False), ("watch winder", "watch", False),
+    # a watch listing names its own band, strap and crystal after the separator; another
+    # product there (a band ask, a keyboard, a charger) is not the device
+    ("dress watch, sapphire crystal", "watch", True),
+    ("smartwatch | watch band", "watch", False), ("tablet - keyboard", "tablet", False),
+    ("wireless earbuds, charging case", "headphones", False),
+    # a collision reads as names_device does: main.py's department test neutralises it
+    ("dishwasher tablets", "tablet", True), ("electrolyte tablets", "tablet", True),
+]
+
+
+def test_intents_read_as_listings():
+    for term in PHONE_INTENTS:
+        assert dr.names_device_intent(term, "phone"), term
+        # case, curly apostrophes and spacing do not matter
+        assert dr.names_device_intent("  " + term.upper() + " ", "phone"), term
+    for term in NOT_PHONE_INTENTS:
+        assert not dr.names_device_intent(term, "phone"), term
+    for term, family, want in OTHER_INTENTS:
+        assert dr.names_device_intent(term, family) is want, (term, family)
+    # lenient only: whatever names_device accepts, names_device_intent accepts too
+    for term in list(READER) + PHONE_INTENTS + NOT_PHONE_INTENTS:
+        for family in dr.FAMILIES:
+            if dr.names_device(term, family):
+                assert dr.names_device_intent(term, family), (term, family)
+    for blank in (None, "", "   ", 3, float("nan")):
+        assert not dr.names_device_intent(blank, "phone")
+
+
+def test_the_words_beyond_the_family_noun():
+    """beyond_family_noun: the shopper's words once the family's device nouns are gone --
+    what main._device_top_up's normal path asks a catalog title to carry."""
+    cases = [("kids phone", "phone", "kids"), ("toy cell phone", "phone", "toy"),
+             ("phone for seniors", "phone", "for seniors"),
+             ("unlocked android smartphone", "phone", "unlocked android"),
+             ("iPhone", "phone", ""), ("smart phone", "phone", ""),
+             ("ipad", "tablet", ""), ("kindle", "tablet", ""),
+             ("Laptop for College", "laptop", "for college"),
+             ("gift for a vintage watch collector", "watch", "for a vintage collector"),
+             ("noise cancelling headphones", "headphones", "noise cancelling"),
+             # a model / variant word or a bare number belongs to its model line, a
+             # shopping word names no kind: "iphone 12 pro max" and "best phone" read nothing
+             ("iphone 12 pro max", "phone", ""), ("Kindle Paperwhite", "tablet", ""),
+             ("best cheap phone deals", "phone", ""),
+             ("unlocked phone 128gb 6.5 inch", "phone", "unlocked 128gb inch"),
+             ("samsung galaxy s21 5g phone", "phone", "samsung galaxy s21 5g")]
+    for text, family, want in cases:
+        assert dr.beyond_family_noun(text, family) == want, (text, family)
+    for blank in (None, "", "   ", 3):
+        assert dr.beyond_family_noun(blank, "phone") == ""
+    assert dr.beyond_family_noun("kids phone", "not a family") == ""
+
+
+E2_QUERY = ("I need a smartphone with a great camera and battery life for travelling, but I "
+            "don't want a flagship-priced phone.")
+
+
+def test_negated_words_leave_the_kind_words():
+    """2026-12-01 review: "android phone but not samsung" asked a title to carry "but not
+    samsung", and the page-2 fill read Samsung phones in by "samsung". A negation cue and
+    the rest of its clause leave beyond_family_noun; negated_words is that clause, cue,
+    device nouns, model words and numbers removed: what a title read in must NOT carry.
+    (text, family, beyond_family_noun, negated_words)"""
+    cases = [
+        ("android phone but not samsung", "phone", "", "samsung"),
+        ("unlocked android phone but not samsung", "phone", "unlocked", "samsung"),
+        ("phone that is not a flip phone", "phone", "that is", "a flip"),
+        ("smartphone that isn't red", "phone", "that", "red"),
+        ("unlocked phone without a contract", "phone", "unlocked", "a contract"),
+        (E2_QUERY, "phone",
+         "i need a with a great camera and battery life for travelling, but i .",
+         "a flagship-priced"),
+        # a clause ends at punctuation (not a decimal point) or a word that starts a new one
+        ("smartphone, no samsung or apple, with a good camera", "phone",
+         ", , with a good camera", "samsung or apple"),
+        ("phone with no bloatware and a good camera", "phone", "with and a good camera",
+         "bloatware"),
+        ("not a 6.5 inch phone", "phone", "", "a inch"),
+        # a hyphenated cue negates its own word only
+        ("non-smart phone for kids", "phone", "for kids", "smart"),
+        ("no-contract unlocked phone", "phone", "unlocked", "contract"),
+        # contractions, with or without the apostrophe; "want" / "front" are no cue
+        ("a phone i can't break", "phone", "a i", "break"),
+        ("phone i dont want for gaming", "phone", "i", "for gaming"),
+        ("phone i want for gaming", "phone", "i want for gaming", ""),
+        ("front camera phone", "phone", "front camera", ""),
+        # words that only start like a cue: none
+        ("note taking tablet", "tablet", "note taking", ""),
+        ("noise cancelling headphones", "headphones", "noise cancelling", ""),
+        ("nothing phone 2", "phone", "nothing", ""),
+        ("nonstick phone grip", "phone", "nonstick grip", ""),
+        # a negated device noun names nothing (a residual: iPhones are not blocked)
+        ("android phone instead of an iphone", "phone", "", "an"),
+        ("gift for my dad who loves watches but not smartwatches", "watch",
+         "for my dad who loves", ""),
+    ]
+    for text, family, kept, negated in cases:
+        assert dr.beyond_family_noun(text, family) == kept, (text, family)
+        assert dr.negated_words(text, family) == negated, (text, family)
+    for blank in (None, "", "   ", 3):
+        assert dr.negated_words(blank, "phone") == ""
+    assert dr.negated_words("phone but not samsung", "not a family") == ""
+
+
+def test_the_strict_reader_is_unchanged_by_the_listing_reader():
+    """requested_device / names_device (the query side and the gift reserve) still fail
+    closed on the listing phrasings: only main._intents_name_device reads them leniently."""
+    assert dr.requested_device("smartphone great camera") == D("camera", False, False)
+    assert dr.requested_device("smartphone long battery life") == D("phone", False, True)
+    assert dr.requested_device("smartphone, great camera, long battery") == \
+        D("camera", False, True)
+    for term in ("Google Pixel 7a", "smartphone budget", "smartphone: great camera and long "
+                 "battery"):
+        assert dr.requested_device(term) is None, term
+        assert not dr.names_device(term, "phone"), term
+
+
 # ------------------------------------------------------------------ rows
 # (vertical, title, family, expected role, expected addon rank or None = not checked)
 ROWS = [
@@ -442,6 +634,31 @@ ROWS = [
     ("Electronics", "Hifonics HFEQ7 7-Band 9 Volts 1/2 DIN Pre-Amp Car Audio Graphic Equalizer "
      "with Front 3.5mm Auxiliary Input, Rear RCA Auxiliary Input and High Level Speaker Inputs "
      "Black", "speaker", "accessory", None),
+    # 2026-12-01 (E2): real handsets catalog_taxonomy now files as phones are core phones --
+    # a Galaxy A50 that lists its "Triple Camera" is no core camera any more, an Xperia and a
+    # Galaxy S III named without a family noun count -- while the two non-phones the phone
+    # family held are not: a neoprene phone pocket (a case now) and a Faraday bag that names
+    # a cell phone (and a Faraday heat-blocker pad, which was a core laptop)
+    ("Electronics", "SAMSUNG Galaxy A50 SM-A505G 128GB, Dual Sim, 6.4\" Infinity-U Display, "
+     "Triple Camera, 4GB RAM, GSM Unlocked International Model, No Warranty (Black)", "phone",
+     "core", None),
+    ("Electronics", "SAMSUNG Galaxy A50 SM-A505G 128GB, Dual Sim, 6.4\" Infinity-U Display, "
+     "Triple Camera, 4GB RAM, GSM Unlocked International Model, No Warranty (Black)", "camera",
+     "accessory", None),
+    ("Electronics", "Samsung Galaxy Note 10 Lite (N770F/DS) 128GB 8GB RAM International Version "
+     "- Aura Black", "phone", "core", None),
+    ("Electronics", "Sony Xperia Z3 SOL26 32GB 3GB RAM Japanese International Version No "
+     "Warranty (Black)", "phone", "core", None),
+    ("Electronics", "Samsung Galaxy S III 16GB SPH-L710 Marble White - Sprint", "phone", "core",
+     None),
+    ("Electronics", "Straight Talk Samsung Galaxy S5. Use Verizon Towers on Straight Talk. "
+     "(Black)", "phone", "core", None),
+    ("Electronics", "BUILT Neoprene Smartphone Pocket, Scatter Dot", "phone", "accessory", None),
+    ("Electronics", "Black Canvas Faraday Jacket Fliptop RFID EMP Privacy Bag X-Large 4.5 x 6.5 "
+     "Cell Phone, Hard Drive, Key Fobs Protection Anti-Tracking Anti-Spying GPS Signal Blocker "
+     "Pouch", "phone", "accessory", None),
+    ("Electronics", "Laptop Shield Pad Faraday Fabric, Portable Heat Blocker for Laptops, Used "
+     "for Laptop, I-pad, Phone", "laptop", "accessory", None),
 ]
 
 
@@ -464,6 +681,18 @@ def test_core_role_and_addon_rank_from_the_load_time_columns():
                 assert dr.mentions(row, family), title
             if rank is not None:
                 assert dr.addon_rank(row, family) == rank, (title, dr.addon_rank(row, family))
+
+
+def test_core_columns_prefilter_every_core_row():
+    """core_columns is is_core's column part as a whole-frame prefilter (main.py's catalog
+    top-up applies it before is_core): a core row always passes it, for every family."""
+    rows = _annotated(ROWS)
+    for family in dr.FAMILIES:
+        column, values = dr.core_columns(family)
+        for row in rows:
+            if dr.is_core(row, family):
+                assert row.get(column) in values, (family, row["Product_title"])
+    assert {dr.core_columns(f)[0] for f in dr.FAMILIES} == {"watch_kind", "item_category"}
 
 
 def test_core_needs_the_device_role():
@@ -537,7 +766,12 @@ def _real_catalog():
 # them core], camera 3,259 [3,841; 3,260 / 3,844 before R2: an air blower was core, and
 # two camera cleaning kits], speaker 2,153 [2,802; 2,032 / 2,613 before the 2026-10-30
 # review took the car category's 124 speakers in and three "1/2 DIN" equalizers out]. Judged
-# precision (build/NOTES_B1.md "Review round"): ~0.93-1.00 a family. The ranges keep a
+# precision (build/NOTES_B1.md "Review round"): ~0.93-1.00 a family. 2026-12-01 (E2's phone
+# fixes, the whole-catalog diff: 23 rows): phone 49 -> 61 [215 -> 228] (14 handsets read as
+# phones now; a phone pocket and a Faraday bag are not core), tablet 476 -> 478 (two Galaxy
+# Tabs listed "No Warranty" were protection plans), laptop 2,245 -> 2,244 (a Faraday
+# heat-blocker pad), camera 3,259 -> 3,258 (a Galaxy A50 that lists "Triple Camera"); the
+# other families unchanged. The ranges keep a
 # ~10-15% margin: a catalog_taxonomy or title-rule change that moves a count out of its
 # range is a deliberate edit here too
 CORE_RANGES = {"watch": (1800, 2300), "laptop": (2000, 2600), "headphones": (3200, 4100),

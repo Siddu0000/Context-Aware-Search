@@ -45,15 +45,6 @@ from typing import NamedTuple, Optional
 
 FAMILIES = ("watch", "laptop", "headphones", "phone", "tablet", "camera", "speaker")
 
-# What main.py retrieves when a device ask's pool DRIFTED to look-alikes (2026-11-19: a
-# smartphone ask with camera and battery words retrieved camera batteries on gte-large-en):
-# the device itself in plain generic words -- never a brand, a model or the shopper's text.
-FAMILY_QUERY = {
-    "watch": "wrist watch", "laptop": "laptop computer", "headphones": "headphones",
-    "phone": "smartphone", "tablet": "tablet computer", "camera": "digital camera",
-    "speaker": "portable speaker",
-}
-
 # Role tiers of a row under a device ask, best first (main.py partitions on them)
 CORE, UNKNOWN, ACCESSORY = 0, 1, 2
 ROLE_NAMES = {CORE: "core", UNKNOWN: "unknown", ACCESSORY: "accessory"}
@@ -140,11 +131,13 @@ _TRAILING_RE = re.compile(r"(?:\s+(?:\d[\w.$/'\"-]*|inch(?:es)?|in|gb|tb|mm|pack
 # knows the word. Until the 2026-10-27 review one unknown word was allowed and each of
 # those read as the device, seated the device over what was asked for and sent the device
 # constraint.
-_TAIL_WORDS = frozenset((
-    # model / variant
+_MODEL_WORDS = frozenset((
     "pro", "max", "plus", "mini", "ultra", "se", "air", "lite", "series", "gen",
     "generation", "edition", "classic", "active", "sport", "x", "xl", "xr", "xs", "s", "e",
-    "fe", "new", "latest", "paperwhite", "oasis", "hero",
+    "fe", "new", "latest", "paperwhite", "oasis", "hero"))
+_SHOPPING_WORDS = frozenset((
+    "gift", "gifts", "idea", "ideas", "deal", "deals", "sale", "cheap", "best"))
+_TAIL_WORDS = _MODEL_WORDS | _SHOPPING_WORDS | frozenset((
     # descriptors and specs
     "unlocked", "renewed", "refurbished", "wireless", "bluetooth", "noise", "cancelling",
     "canceling", "cancellation", "waterproof", "gaming", "smart", "digital", "analog",
@@ -153,9 +146,7 @@ _TAIL_WORDS = frozenset((
     "black", "white", "silver", "gold", "rose", "pink", "blue", "red", "green", "grey",
     "gray", "brown", "purple", "yellow", "orange", "navy", "beige",
     # a computer named as one ("laptop computer", "notebook pc")
-    "computer", "computers", "pc",
-    # shopping words
-    "gift", "gifts", "idea", "ideas", "deal", "deals", "sale", "cheap", "best"))
+    "computer", "computers", "pc"))
 
 # A word BEFORE the family noun that makes it another device (2026-10-30 review): the ask's
 # twin of the title rules' _OTHER_DEVICE_RE['tablet'] and _LANDLINE_RE. "drawing tablet",
@@ -272,6 +263,238 @@ def names_device(text, family: str) -> bool:
     return reading is not None and reading.family == family and not reading.accessory_asked
 
 
+# ------------------------------------------------------------------ intents
+# A translator INTENT is a short product listing (the QE prompt: "Each intent reads like a
+# short product listing", its DEVICE bullet: "the setting as specs"), so it often names
+# the device and then its specs with no connector: "smartphone 48MP camera", "smartphone,
+# great camera, long battery", "smartphone (long battery life)", "Google Pixel 7a". The
+# query reader above fails closed on each (a camera ask, a battery accessory ask, None):
+# right for a SHOPPER's words, where a noun after the device is what they want, wrong for
+# an intent the translator wrote for a device ask -- the 2026-11-26 review's E2 page
+# ("I need a smartphone with a great camera and battery life ...") could only act if most
+# of its intents read as phone asks (main._intents_name_device). names_device_intent
+# reads such an intent leniently; requested_device, names_device and the gift reserve
+# keep the strict reading. Used ONLY by main._intents_name_device, and only where the
+# query itself already read as a device ask in an Electronics-led pool.
+# Where a listing's head ends: a comma, semicolon, colon, pipe, a spaced dash or an en /
+# em dash, an opening parenthesis ("smartphone - long battery life", "smartphone (128gb)")
+_LISTING_SEP_RE = re.compile(r"[,;:|(\[]|\s-+\s|\s?[–—]\s?")
+# Spec phrases a listing puts after the device: what the device HAS, never another
+# product. A camera / battery / display / storage noun counts only with a spec word or a
+# number before it ("great camera", "48mp camera", "5000mah battery", "6.5 inch display",
+# "128gb storage"): a bare "phone camera", "phone battery pack" or "phone screen" still
+# names the camera, the battery or the part
+_NUMBER = r"\d+(?:[.,]\d+)?"
+_CAMERA_SPEC = (r"(?:great|good|excellent|best|better|high-resolution|high-res|"
+                r"high-quality|pro|dual|triple|quad|wide-angle|ultra-wide|zoom|night|decent|"
+                r"quality|amazing|rear|front|selfie|" + _NUMBER + r" ?(?:mp|megapixels?))")
+_BATTERY_SPEC = (r"(?:long|longer|long-lasting|all-day|big|bigger|large|great|good|best|"
+                 r"extended|high-capacity|huge|massive|" + _NUMBER + r" ?mah)")
+_DISPLAY_SPEC = (r"(?:amoled|oled|lcd|ips|retina|hd|fhd|full hd|large|big|bigger|bright|"
+                 + _NUMBER + r" ?(?:inch(?:es)?|in|\"|”|''|hz))")
+_CAMERA_PHRASE = (r"(?:" + _CAMERA_SPEC + r"[ -])+(?:cameras?|photos?|pictures?|photography)|"
+                  r"camera quality|photo quality")
+_OTHER_SPEC_PHRASE = (
+    r"(?:" + _BATTERY_SPEC + r"[ -])+batter(?:y|ies)(?: life)?|batter(?:y|ies) life|"
+    r"(?:" + _DISPLAY_SPEC + r"[ -])+(?:displays?|screens?)|"
+    + _NUMBER + r" ?(?:gb|tb|mb)(?: (?:ram|memory|storage|ssd|hdd|rom|emmc))?|"
+    r"(?:fast|quick|rapid|wireless) charging|dual[- ]sim|expandable storage|"
+    + _NUMBER + r" ?(?:mp|megapixels?|mah|inch(?:es)?|in|\"|”|''|hz|k|p)")
+
+
+def _spec_re(phrase: str):
+    """A spec phrase leaves with the coordinator that joined it to the rest ("smartphone
+    great camera and long battery" -> "smartphone", not "smartphone and")."""
+    return re.compile(r"(?:(?<![\w-])(?:and|with|plus)\s+|[&+]\s*)?(?<![\w-])(?:" + phrase
+                      + r")(?![\w-])(?:\s+(?:and|plus)(?![\w-])|\s*[&+])?")
+
+
+# The camera family keeps its camera phrases: there "great camera" is the device itself
+_SPEC_RE = {True: _spec_re(_CAMERA_PHRASE + "|" + _OTHER_SPEC_PHRASE),
+            False: _spec_re(_OTHER_SPEC_PHRASE)}
+# What a removed phrase can leave dangling at the end ("smartphone 48mp camera for
+# travel" -> "smartphone for")
+_DANGLING_RE = re.compile(r"(?:\s+(?:for|with|and|or|plus|in|on|at|to|from|by|under|"
+                          r"that|which|but))+$")
+# Positioning and setting words a listing puts after the device ("smartphone budget",
+# "smartphone mid-range", "smartphone travel"): never a product noun
+_DESCRIPTOR_RE = re.compile(
+    r"(?<![\w-])(?:budget|affordable|cheap|cheaper|inexpensive|low-cost|low cost|"
+    r"mid-range|midrange|mid range|entry-level|value|non-flagship|travel|travell?ing|"
+    r"rugged|durable|lightweight|slim|thin|compact|portable)(?![\w-])")
+# Phone MODEL lines a listing names without a family noun ("Google Pixel 7a", "Samsung
+# Galaxy A54", "Motorola Moto G Power", "OnePlus Nord"); never a watch, buds, tab, book or
+# pad of the same line, nor a Galaxy Note 10.1 / 8.0 (tablets)
+_PHONE_MODEL_RE = re.compile(
+    r"\b(?:galaxy (?:s|a|note|z|j|m) ?\d+(?!\d|\.\d)\w*|galaxy z (?:fold|flip) ?\d*\w*|"
+    r"pixel ?\d+\w*|moto g(?: ?\d+\w*)?|oneplus(?: ?\d+\w*)?|"
+    r"iphone ?(?:\d+\w*|se|pro|mini|max|xr|xs|x))\b"
+    r"(?!\s*(?:watch|buds?|tab|tablets?|book|pad|band|fit)\b)")
+_POSSESSIVE_RE = re.compile(r"\b(?:my|our|his|her|their|your)\b")
+
+
+def _strip_specs(text: str, family: str) -> str:
+    """`text` without its spec phrases, descriptor words and the connectors they leave
+    dangling, whitespace collapsed (module notes above)."""
+    spec_re = _SPEC_RE[family != "camera"]
+    for _ in range(4):
+        stripped = _DESCRIPTOR_RE.sub(" ", spec_re.sub(" ", text))
+        stripped = _DANGLING_RE.sub("", " ".join(stripped.split())).strip(" ,.!?;:-&+")
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
+def _phone_model_ask(text: str) -> bool:
+    """A phone named by its model line alone, with no other family's noun, no accessory
+    noun and no owner (a care verb or a possessive): "samsung galaxy a54 unlocked"."""
+    if not _PHONE_MODEL_RE.search(text) or _OWNER_VERB_RE.search(text) or \
+            _POSSESSIVE_RE.search(text) or _ACCESSORY_NOUN_RE.search(text):
+        return False
+    return not any(rx.search(text) for f, rx in FAMILY_RE.items() if f != "phone")
+
+
+# Accessory nouns a WATCH listing names as part of the watch itself, after a separator
+# ("mens automatic watch - leather strap", "dress watch, sapphire crystal"): its band and
+# case parts. For every other family such a noun after the separator is another product
+_LISTING_PARTS = {"watch": re.compile(
+    r"\b(?:bands?|straps?|bracelets?|links?|loops?|chains?|crystals?|bezels?|crowns?|"
+    r"movements?|glass)\b")}
+
+
+def _other_product_after(rest: str, family: str) -> bool:
+    """Whether what follows a listing separator names ANOTHER product, so the text before
+    it is no device listing (2026-12-01 review: "smartphone | screen protector",
+    "smartphone - repair kit", "smartphone, smartwatch", "tablet - keyboard" read as device
+    intents): another family's noun, an accessory ask of its own ("smartwatch | watch
+    band"), or an accessory noun -- the family's own listing parts aside -- left once the
+    spec phrases are gone ("6.5 inch screen protector" -> "protector")."""
+    rest = _strip_specs(rest, family)
+    if any(rx.search(rest) for f, rx in FAMILY_RE.items() if f != family):
+        return True
+    reading = requested_device(rest)
+    if reading is not None and reading.accessory_asked:
+        return True
+    parts = _LISTING_PARTS.get(family)
+    return any(parts is None or not parts.fullmatch(m.group(0))
+               for m in _ACCESSORY_NOUN_RE.finditer(rest))
+
+
+def names_device_intent(text, family: str) -> bool:
+    """Whether a translator INTENT asks for the device itself of `family` (block comment
+    above): names_device, else the listing's head -- cut at the first listing separator
+    after the device noun, unless what follows names another product
+    (_other_product_after) -- without its spec phrases and descriptor words, read by
+    names_device again; for the phone family also a bare model line (_phone_model_ask).
+    A lexical collision reads as names_device does ("dishwasher tablets" names a tablet):
+    main.py's department test is what neutralises it."""
+    if names_device(text, family):
+        return True
+    t = _norm(text)
+    if not t or family not in FAMILY_RE:
+        return False
+    anchor = FAMILY_RE[family].search(t)
+    if family == "phone":
+        model = _PHONE_MODEL_RE.search(t)
+        if model and (anchor is None or model.start() < anchor.start()):
+            anchor = model
+    if anchor is not None:
+        cut = _LISTING_SEP_RE.search(t, anchor.end())
+        if cut:
+            if _other_product_after(t[cut.start():], family):
+                return False
+            t = t[:cut.start()]
+    t = _strip_specs(t, family)
+    if t and names_device(t, family):
+        return True
+    return family == "phone" and _phone_model_ask(t)
+
+
+# What beyond_family_noun drops besides the device noun: a model / variant word or a bare
+# number belongs to the model line it follows ("iphone 12 pro max": "pro" alone matched a
+# "Moto G Pro"), a shopping word names no kind of device
+_NOT_A_KIND_RE = re.compile(
+    r"(?<![\w'-])(?:" + "|".join(sorted(map(re.escape, _MODEL_WORDS | _SHOPPING_WORDS),
+                                        key=len, reverse=True))
+    + r"|\d+(?:[.,]\d+)?)(?![\w'-])")
+# A negation cue: what follows it, to the end of its clause, is what the shopper does NOT
+# want ("android phone but not samsung", "I don't want a flagship-priced phone"). Wider
+# than exclusions._CUE_RE (any n't contraction, "instead of", "rather than"), and read for
+# the device top-up only, whose rows no reranker judges: a word read here never selects a
+# catalog row, and a row whose title carries one is never read in (2026-12-01 review:
+# "android phone but not samsung" read two Samsung phones onto page 2 BY the word
+# "samsung"). Longer cues first: the alternation takes the first that matches.
+_NEGATION_RE = re.compile(
+    r"(?<![\w'-])(?:(?:do|does|did)(?:n'?t| not) (?:want|like|need)|but not|anything but|"
+    r"other than|instead of|rather than|free of|free from|except(?: for)?|not|no|non|"
+    r"never|without|w/o|avoid(?:ing|s)?|minus|hate[sd]?|dislike[sd]?|\w+n't|"
+    r"(?:do|does|did|is|are|was|were|could|would|should|ca|wo)nt)(?![\w'])")
+# Where a negated clause ends: punctuation (not a decimal point or a thousands comma) or a
+# word that starts a new one ("no bloatware and a good camera", "not samsung but a big
+# screen", "not samsung with a good camera"). "or" / "nor" continue the negation ("no case
+# or charger")
+_CLAUSE_END_RE = re.compile(r"[;:!?()]|[.,](?!\d)|(?<![\w'-])(?:and|but|with|so|because)"
+                            r"(?![\w'-])")
+
+
+def _split_negated(t: str) -> tuple:
+    """(kept, negated): normalised `t` without its negated clauses, and those clauses'
+    words after their cue, each joined by spaces. A hyphenated cue negates its own word
+    only ("non-smart phone for kids": "smart", the kids kept)."""
+    kept, negated, pos = [], [], 0
+    while True:
+        cue = _NEGATION_RE.search(t, pos)
+        if cue is None:
+            kept.append(t[pos:])
+            break
+        kept.append(t[pos:cue.start()])
+        if t.startswith("-", cue.end()):
+            space = t.find(" ", cue.end())
+            stop = space if space >= 0 else len(t)
+        else:
+            end = _CLAUSE_END_RE.search(t, cue.end())
+            stop = end.start() if end else len(t)
+        negated.append(t[cue.end():stop].lstrip("-"))
+        pos = stop
+    return " ".join(kept), " ".join(negated)
+
+
+def _kind_words(t: str, family: str) -> str:
+    return " ".join(_NOT_A_KIND_RE.sub(" ", FAMILY_RE[family].sub(" ", t)).split())
+
+
+def beyond_family_noun(text, family: str) -> str:
+    """`text` normalised, its negated clauses (_NEGATION_RE), the family's device nouns,
+    model / variant words, shopping words and bare numbers removed: the shopper's words
+    for the KIND of device -- "kids" in "kids phone", "for seniors", "unlocked ... 128gb"
+    -- '' when nothing else is left ("iphone", "smartphone", "iphone 12 pro max", "best
+    phone", "android phone but not samsung"). main._device_top_up's normal path reads
+    catalog rows only when their title carries one of these words (2026-12-01 review:
+    reading every core phone into a kids / toy / senior phone pool seated 15 generic
+    smartphones over what retrieval had found -- the catalog's phones never say "kids" or
+    "toy")."""
+    t = _norm(text)
+    if not t or family not in FAMILY_RE:
+        return ""
+    return _kind_words(_split_negated(t)[0], family)
+
+
+def negated_words(text, family: str) -> str:
+    """The words of `text`'s negated clauses (_NEGATION_RE), the cue itself, the family's
+    device nouns, model / variant words, shopping words and bare numbers removed -- what
+    the shopper said they do NOT want: "samsung" in "android phone but not samsung", "flip"
+    in "phone that is not a flip phone"; '' when none. main._device_top_up never reads in a
+    catalog row whose title carries one (2026-12-01 review). Lexical: a wanted "no-X"
+    attribute reads as X ("no contract phone": "contract"), so such rows are not read in
+    either -- the fill only ever reads fewer rows for it -- and a negated device sub-kind
+    the family nouns cover reads nothing ("not a smartwatch", "not an iphone")."""
+    t = _norm(text)
+    if not t or family not in FAMILY_RE:
+        return ""
+    return _kind_words(_split_negated(t)[1], family)
+
+
 # ------------------------------------------------------------------ rows
 def _label(row: dict, column: str) -> str:
     """A load-time label column as a str ('' for None, NaN, absent)."""
@@ -341,6 +564,24 @@ def _title_is_the_device(title: str, family: str) -> bool:
     return not _for_the_device(title, family)
 
 
+def core_columns(family: str) -> tuple:
+    """(column, values): is_core's column part as a whole-frame prefilter -- every core
+    row of `family` holds one of `values` in `column` (_category_core).
+    app/device_catalog.py (main.py's catalog top-up) applies it vectorised to ~300K rows,
+    then is_core to what is left."""
+    if family == "watch":
+        return ("watch_kind", frozenset({"watch"}))
+    if family in _CATEGORY_OF:
+        return ("item_category", frozenset({_CATEGORY_OF[family]}))
+    if family == "laptop":
+        return ("item_category", frozenset({"computers"}))
+    if family == "camera":
+        return ("item_category", _CAMERA_CATEGORIES)
+    if family == "speaker":
+        return ("item_category", _SPEAKER_CATEGORIES)
+    raise KeyError(family)
+
+
 def _category_core(row: dict, family: str) -> bool:
     """is_core's column part: the load-time category (or watch_kind) alone."""
     if _grocery(row):
@@ -380,7 +621,11 @@ _HEAD_NOUN_EXTRA = {
     "laptop": (r"notebooks?|netbooks?|"
                r"2-in-1(?=.*\b(?:\d+ ?(?:gb|tb)|ssd|ram|intel|ryzen|core i\d))"),
     "headphones": r"in-ear monitors?",
-    "phone": r"galaxy (?:s|note|a|z|j|m) ?\d+\w*|pixel \d\w*|moto [gez]\w*|oneplus",
+    # Sony's Xperia line and the Galaxy S II-IV named in roman numerals (2026-12-01: the
+    # handsets catalog_taxonomy now files as phones -- "Sony Xperia Z3 SOL26 32GB",
+    # "Samsung Galaxy S III 16GB SPH-L710")
+    "phone": (r"galaxy (?:s|note|a|z|j|m) ?\d+\w*|galaxy s (?:ii|iii|iv)|"
+              r"xperia|pixel \d\w*|moto [gez]\w*|oneplus"),
     "tablet": r"galaxy tabs?|fire hd|fire \d+|surface (?:pro|go)|nook|kobo|ebook readers?",
     "camera": r"cams?|webcams?|slrs?|mirrorless|instax",
     "speaker": r"sub ?woofers?|loud ?speakers?",
@@ -463,6 +708,9 @@ _ADDON_TITLE_RE = re.compile(
     r"video lights?|light panels?|cleaning|cleaners?|boosters?|boxes|box|locks?|"
     r"accessor(?:y|ies)|bases?|armbands?|wedges?|signs?|daypacks?|diaphragms?|voice coils?|"
     r"awg|transmitters?|caps?|cool(?:er|ing) pads?|cooling mats?|"
+    # a signal-blocking bag or sleeve (2026-12-01: "Black Canvas Faraday Jacket ... Privacy
+    # Bag ... Cell Phone" was a core phone)
+    r"faraday|"
     # a housing is an add-on ("GoPro Protective Housing"), a metal one the device's body
     # ("Full Metal Housing Dual Driver ... In-ear", "Zinc Alloy Metal Housing ... Backup Camera")
     r"(?<!metal )(?<!alloy )(?<!aluminum )(?<!aluminium )housings?)" + _E)
@@ -516,7 +764,8 @@ _OTHER_FAMILIES_RE = {f: re.compile("|".join("(?:" + rx.pattern + ")"
 # cards; on its judged sample this check alone kept 12 of 12 handsets that carry a cue
 _MOBILE_CUE_RE = re.compile(
     r"\b(?:smart ?phones?|cell ?phones?|cellphones?|mobile phones?|iphones?|android phones?|"
-    r"flip phones?|unlocked|prepaid|galaxy (?:s|note|a|z|j|m) ?\d+\w*|pixel \d)\b")
+    r"flip phones?|unlocked|prepaid|galaxy (?:s|note|a|z|j|m) ?\d+\w*|galaxy s (?:ii|iii|iv)|"
+    r"xperia|pixel \d)\b")
 _LANDLINE_RE = re.compile(
     r"\b(?:landlines?|cordless|corded|telephones?|handsets?|desk phones?|ip phones?|voip|"
     r"satellite|speakerphones?|call center|walkie|retro)\b")

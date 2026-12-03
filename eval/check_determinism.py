@@ -54,8 +54,10 @@ HEAD_K = 4
 # live), then the first DEFAULT_PAGE_TYPE_ROWS rows of data/page_type_queries.json
 MEETING_QUERIES = ("gift for a vintage watch collector", "black dress", "power bank for camping")
 DEFAULT_PAGE_TYPE_ROWS = 18
-_SNAPSHOT_FIELDS = ("intents", "constraints", "bundle_type", "page1", "page2", "variants1",
-                    "sponsored1", "facets", "match_quality", "total_results", "product")
+# meal_plan (2026-12-01): a meal ask's meals, their ingredients and the shared ones
+_SNAPSHOT_FIELDS = ("intents", "constraints", "bundle_type", "meal_plan", "page1", "page2",
+                    "variants1", "sponsored1", "facets", "match_quality", "total_results",
+                    "product")
 
 
 def default_queries() -> list:
@@ -129,6 +131,7 @@ def snapshot(main_module, query: str, product: bool = True) -> dict:
         "intents": list(p1.get("interpreted_as") or []),
         "constraints": list(p1.get("constraints") or []),
         "bundle_type": p1.get("bundle_type"),
+        "meal_plan": p1.get("meal_plan"),
         "page1": [_ci(r) for r in p1.get("results") or []],
         "page2": [_ci(r) for r in p2.get("results") or []],
         # collapsed colour / size variants and bundle-slot options, per card

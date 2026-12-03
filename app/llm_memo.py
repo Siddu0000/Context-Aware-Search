@@ -177,10 +177,11 @@ def query_sha(query) -> Optional[str]:
 
 def prompts_digest() -> str:
     """First 12 hex of sha256 over every prompt an LLM stage sends, read LIVE (harnesses
-    swap prompts in-process): the seven translator prompts (the legacy general prompt
+    swap prompts in-process): the eight translator prompts (the legacy general prompt
     included), the rerank template, the assistant prompt and the cross-sell prompt.
     Logged at start-up and recorded by the evals as `prompts_sha`. 2026-10-27: moved here
-    from eval/run_eval.py and COMPLEMENTARY_PROMPT added, so every digest changed once."""
+    from eval/run_eval.py and COMPLEMENTARY_PROMPT added, so every digest changed once.
+    2026-12-01: RECIPE_MEALS_PROMPT (the meal-plan prompt) added: 1aee3c86f3aa -> 4e7900006a79."""
     import app.assistant as assistant_module
     import app.recommendations as recommendations_module
     import app.reranker as reranker_module
@@ -188,7 +189,8 @@ def prompts_digest() -> str:
 
     texts = [getattr(translator_module, name) for name in (
         "QUERY_EXPANSION_PROMPT", "RECIPE_PROMPT", "HYDE_PROMPT", "HYBRID_PROMPT",
-        "OUTFIT_PROMPT", "SETUP_PROMPT", "QUERY_EXPANSION_OUTFIT_PROMPT")]
+        "OUTFIT_PROMPT", "SETUP_PROMPT", "QUERY_EXPANSION_OUTFIT_PROMPT",
+        "RECIPE_MEALS_PROMPT")]
     texts += [reranker_module.RERANK_PROMPT_TEMPLATE, assistant_module.ASSISTANT_PROMPT,
               recommendations_module.COMPLEMENTARY_PROMPT]
     # A separator no prompt contains: moving text across a boundary changes the digest
@@ -903,8 +905,12 @@ def startup_check(timeout: Optional[float] = None) -> dict:
         e = outcome["error"]
         if memo is not None:
             memo._error("probe", e)
+        # "<Type>: <detail>" without a provider's message: the App's store is a Volume through
+        # the Files API, whose refusal names the user, the workspace host and the principal
+        from app import query_guard   # imports only app.config: no cycle
+
         return {"ok": False, "enabled": True, "location": location(),
-                "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+                "detail": query_guard.error_label(e)}
     return {"ok": True, "enabled": True, "backend": outcome["kind"], "location": location(),
             "detail": outcome["kind"]}
 

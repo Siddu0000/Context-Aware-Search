@@ -769,6 +769,111 @@ def test_keyword_search_pagination():
         assert any("9" in c.value and "contain" in c.value for c in at.caption)
 
 
+def test_keyword_cards_draw_their_variants_and_no_listing_caption():
+    """2026-12-01 (KEYWORD_DEDUP): /keyword_search sends one card per product, the
+    product's other listings as `variants`, totals in cards and num_matched in listings.
+    The payload here is the real endpoint's (app.main.keyword_search over a small index):
+    the keyword grid draws "+N colours" and the product page "Also available in", as on
+    AI Search, and "N products contain these keywords" no longer shows on every page that
+    merged a repeat (it said more matched than the header's total)."""
+    import pandas as pd
+
+    import app.config as cfg
+    import app.main as main
+    from app.keyword_search import KeywordSearchEngine
+
+    rows = [{"Product_title": "Floral Summer Maxi Dress for Women", "store": "Huhot",
+             "bsns_vrtcl_name": "Fashion", "product_type": "apparel", "color": colour,
+             "prod_description": "belt fixture", "average_rating": 4.0,
+             "rating_number": 90 - i, "parent_asin": f"D{i}",
+             "img_url": f"https://img.example/{i}.jpg"}
+            for i, colour in enumerate(("Red", "Blue", "Navy"))]
+    rows.append({"Product_title": "Leather Dress Belt for Men", "store": "Belto",
+                 "bsns_vrtcl_name": "Fashion", "product_type": "accessory", "color": "Brown",
+                 "prod_description": "belt fixture", "average_rating": 4.0,
+                 "rating_number": 5, "parent_asin": "B1",
+                 "img_url": "https://img.example/9.jpg"})
+    engine = KeywordSearchEngine()
+    engine.index(pd.DataFrame(rows))
+    knobs = {"KEYWORD_DEDUP": True, "KEYWORD_FAMILY_CAP": 3, "VARIANT_COLLAPSE": True}
+    saved = (main._keyword_engine, {k: getattr(cfg, k) for k in knobs})
+    main._keyword_engine = engine
+    for k, v in knobs.items():
+        setattr(cfg, k, v)
+    try:
+        def kw(p):
+            return main.keyword_search(query=p["query"], top_k=int(p["top_k"]),
+                                       sponsored=False, page=int(p.get("page", 1)))
+
+        payload = kw({"query": "belt", "top_k": 12})
+        assert (payload["num_matched"], payload["total_results"]) == (4, 2), payload
+        card = next(r for r in payload["results"] if r.get("variants"))
+        assert card["n_variants"] == 3 and card["variants"][0]["catalog_index"] == \
+            card["catalog_index"]
+        with fake_http(FakeAPI(keyword=kw)):
+            at = _run(_page("keyword_search.py", {"keyword__query": "belt"}))
+            assert any("+2 colours" in b for b in _html(at)), "the swatches are drawn"
+            assert not any("contain these keywords" in c.value for c in at.caption)
+            [t for t in at.toggle if t.label == "Developer details"][0].set_value(True)
+            _run(at)
+            assert any("4 matching listings shown as 2 products" in c.value
+                       for c in at.caption), [c.value for c in at.caption]
+            _button(at, f"grid__{card['catalog_index']}").click()
+            _run(at)
+            keys = api_keys(at)
+            assert {f"variant_keyword_{v['catalog_index']}" for v in card["variants"]} <= \
+                set(keys), keys
+            assert any("Also available in" in b for b in _html(at))
+    finally:
+        main._keyword_engine = saved[0]
+        for k, v in saved[1].items():
+            setattr(cfg, k, v)
+
+
+def test_variant_labels_tell_sizes_and_copies_apart():
+    """2026-12-01 review: keyword cards now carry Grocery sizes, pack counts and other
+    sellers' copies (KEYWORD_DEDUP), which have no colour, and their long titles differ
+    only past the 40th character, so every "Also available in" button read the same
+    title[:40] and only "(1)" / "(2)" told them apart. A variant with no colour is now
+    labelled with what its title adds after the words every variant shares."""
+    from ui_common import variant_labels
+    base = "Zesty Extra Virgin Olive Oil, Cold Pressed, First Harvest, Imported"
+    sizes = [{"catalog_index": 1, "title": f"{base} 16.9 oz (Pack of 2)"},
+             {"catalog_index": 2, "title": f"{base} 25.4 oz (Pack of 2)"},
+             {"catalog_index": 3, "title": f"{base} - 33.8 oz"}]
+    assert variant_labels(sizes) == ["16.9 oz (Pack of 2)", "25.4 oz (Pack of 2)",
+                                     "33.8 oz"]
+    # a colour still wins (AI Search's Fashion variants are unchanged), and only the
+    # colourless variants are compared: a lone one keeps its title
+    assert variant_labels([dict(sizes[0], color="Red"), sizes[1]]) == \
+        ["Red", sizes[1]["title"][:40]]
+    # identical titles (another seller's copy): the title, numbered by the caller as before
+    copies = [{"catalog_index": 4, "title": base}, {"catalog_index": 5, "title": base}]
+    assert variant_labels(copies) == [base[:40]] * 2
+    # one title the other extends: both keep the last shared word
+    assert variant_labels([{"title": "Oil Spray, Bottle"}, {"title": "Oil Spray, Bottle, Pack of 3"}]) \
+        == ["Bottle", "Bottle, Pack of 3"]
+    # punctuation or case alone is no difference: each keeps its own title, as before (two
+    # distinct labels, so the caller numbers neither)
+    assert variant_labels([{"title": "Yoga Pants, Pocket"}, {"title": "yoga pants Pocket"}]) \
+        == ["Yoga Pants, Pocket", "yoga pants Pocket"]
+    assert variant_labels([{"title": None}]) == ["Option"]
+    # punctuation is a token boundary, and the cut leaves no stray ')' (a real jeans pair)
+    assert variant_labels([{"title": "Biker Jeans Stretch (Grey Vintage,32)"},
+                           {"title": "Biker Jeans Stretch (Grey Vintage,34)"}]) == ["32", "34"]
+
+    card = _product(1, Product_title=sizes[0]["title"], n_variants=3, variants=sizes)
+    with fake_http(FakeAPI(keyword=lambda p: {"results": [card], "num_matched": 3,
+                                              "total_results": 1, "total_pages": 1,
+                                              "page": 1, "page_size": 12})):
+        at = _run(_page("keyword_search.py", {"keyword__query": "olive oil"}))
+        assert any("+2 options" in b for b in _html(at)), "sizes are options, not colours"
+        _button(at, "grid__1").click()
+        _run(at)
+        labels = [_plain(b.label) for b in at.button if (b.key or "").startswith("variant_")]
+        assert labels == ["16.9 oz (Pack of 2)", "25.4 oz (Pack of 2)", "33.8 oz"], labels
+
+
 def test_assistant_defaults_to_12_and_scrolls_on_view_and_back():
     reply = {"reply": "Here you go", "action": "search", "new_topic": True,
              "search_query": "desk chair", "results": [_product(i) for i in range(12)]}
@@ -2343,6 +2448,288 @@ def test_no_claim_on_the_new_rail_and_card_button():
             shown = shown.replace("Amazon Reviews 2023", "")   # the dataset citation
             assert not _FORBIDDEN.search(shown), _FORBIDDEN.search(shown)
 
+
+def test_every_tail_note_is_hidden_from_shoppers():
+    """main.py's pipeline notes on unjudged rows (`*_TAIL_REASON`, 2026-12-01: also the
+    catalog-read device rows) are mapped to nothing by friendly_reason. Read from the source
+    so this suite never imports the API."""
+    import ui_common
+    src = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
+    notes = re.findall(r'^_[A-Z_]*TAIL_REASON = "([^"]+)"', src, flags=re.M)
+    assert len(notes) >= 2, notes
+    for note in notes:
+        assert ui_common.friendly_reason(note) == "", note
+
+
+# ------------------------------------------------------------------ meal plans (2026-12-01)
+def _evil_terms(evil):
+    """(spinach, feta, missing): with evil, a SHARED ingredient (the overview chip, the
+    "Also uses" captions, its card), an unshared one and a missing one are all EVIL text
+    (2026-12-01 review: only the unshared and missing ones were, and mutants unescaping
+    the chip and the "Also uses" caption survived)."""
+    if not evil:
+        return "spinach", "feta", "saffron"
+    return EVIL, EVIL + " feta", EVIL + " saffron"
+
+
+def _plan_slots(evil=False):
+    """A meal plan's slots as /search sends them: shared first, then each meal's own."""
+    spinach, feta, _ = _evil_terms(evil)
+    terms = ["eggs", spinach, "rice", feta, "peas", "tofu"]
+    slots = [_product(100 + i, source_intent=t) for i, t in enumerate(terms)]
+    slots[0]["alternatives"] = [_product(150, source_intent="eggs")]
+    return slots
+
+
+def _plan(evil=False):
+    spinach, feta, saffron = _evil_terms(evil)
+    return {"meals": [
+        {"name": EVIL if evil else "Omelette", "ingredients": ["eggs", spinach, feta],
+         "missing": []},
+        {"name": "Fried rice", "ingredients": ["rice", "eggs", "peas", saffron],
+         "missing": [saffron]},
+        {"name": "Rice bowl", "ingredients": ["rice", spinach, "tofu"], "missing": []}],
+        "shared": [{"term": "eggs", "meals": [0, 1]}, {"term": spinach, "meals": [0, 2]},
+                   {"term": "rice", "meals": [1, 2]}]}
+
+
+def _plan_payload(evil=False, **over):
+    # total_pages 2 on purpose: the UI draws no pager for a plan whatever the API says
+    return search_payload(1, facets=None, bundle_type="recipe", is_recipe=True,
+                          results=_plan_slots(evil), pages=2, meal_plan=_plan(evil),
+                          interpreted_as=["eggs", "rice"], **over)
+
+
+def _grid_ids(at, prefix="grid_"):
+    return [k for k in api_keys(at) if k.startswith(prefix)]
+
+
+def test_a_meal_plan_renders_its_sections_and_each_slot_once():
+    with fake_http(FakeAPI(search=lambda p: _plan_payload())) as api:
+        at = _run(_page("ai_search.py", {"ai__query": "ingredients for three dinners"}))
+        keys = _grid_ids(at)
+        # the shared slots ONCE, under their own grid; each meal's own under its own
+        assert keys == ["grid_meal_s_100", "grid_meal_s_150", "grid_meal_s_101",
+                        "grid_meal_s_102", "grid_meal0_103", "grid_meal1_104",
+                        "grid_meal2_105"], keys
+        cids = [k.rsplit("_", 1)[1] for k in keys]
+        assert len(cids) == len(set(cids))                    # no product drawn twice
+        assert len(api_keys(at)) == len(set(api_keys(at)))    # no widget key repeats
+        # a Related items button and an Add to cart per product, Option tabs kept
+        assert {k.replace("grid_", "related_") for k in keys} <= set(api_keys(at))
+        assert len([k for k in api_keys(at) if k.startswith("cart_grid")]) == len(keys)
+        assert [t.label for t in at.tabs] == ["Option 1", "Option 2"]
+        # no pager on a plan (the API serves it whole)
+        assert not [k for k in api_keys(at) if "__pg_" in k], api_keys(at)
+        html = "\n".join(_html(at))
+        assert "🍽️ Meal plan" in html and "Shared across your meals (buy once)" in html
+        assert 'class="cas-meal-chip">eggs · 2 meals</span>' in html
+        assert "saffron (not found)" in html
+        for name in ("Omelette", "Fried rice", "Rice bowl"):
+            assert f'<div class="cas-meal-h">{name}</div>' in html, name
+        captions = [c.value for c in at.caption]
+        assert any("Used in" in c and "Omelette · Fried rice" in c for c in captions), captions
+        assert any(c.startswith("Not found in this store") and "saffron" in c for c in captions)
+        assert any(c.startswith("Also uses, from the shared list") for c in captions)
+        assert any("3 meals from one shopping list" in c for c in captions), captions
+        # every card names its ingredient (the title may not)
+        assert any("**peas**" in c for c in captions), captions
+        # the intents moved under Developer details: the overview names every ingredient
+        assert not [t for t in at.text if t.value.startswith("• ")]
+        assert api.count("search") == 1
+        # Back from a meal's card lands on that card
+        _button(at, "grid_meal1_104").click()
+        _run(at)
+        assert at.session_state["ai__view"] == "detail"
+        _button(at, "detail_back_ai").click()
+        _run(at)
+        assert "'grid_meal1_104'" in scripts(at)[0], scripts(at)
+    with fake_http(FakeAPI(search=lambda p: _plan_payload())):
+        at = _page("ai_search.py", {"ai__query": "ingredients for three dinners"})
+        _run(at)
+        [t for t in at.toggle if t.label == "Developer details"][0].set_value(True)
+        _run(at)
+        assert [t.value for t in at.text if t.value.startswith("• ")] == ["• eggs", "• rice"]
+
+
+def test_meal_names_and_ingredients_are_inert_in_every_sink():
+    with fake_http(FakeAPI(search=lambda p: _plan_payload(evil=True))):
+        at = _run(_page("ai_search.py", {"ai__query": "q"}))
+        _assert_inert(at)
+        html = "\n".join(_html(at))
+        # the overview, a meal heading and the shared caption all drew the EVIL text
+        assert html.count("&lt;img src=x&gt;") >= 3, html
+        assert any("Used in" in c.value for c in at.caption)
+        # ... and so did the shared ingredient's chip and the "Also uses" captions
+        import ui_common
+        assert ('class="cas-meal-chip">' + ui_common.esc(EVIL) + " · 2 meals</span>") in html, \
+            html
+        also = [c.value for c in at.caption if c.value.startswith("Also uses")]
+        # Omelette and Rice bowl use the EVIL shared ingredient: their captions name it
+        assert len([c for c in also if "evil" in c]) == 2, also
+    reply = {"reply": "ok", "action": "search", "new_topic": True, "search_query": "q",
+             "bundle_type": "recipe", "is_recipe": True, "results": _plan_slots(evil=True),
+             "meal_plan": _plan(evil=True)}
+    with fake_http(FakeAPI(chat=lambda body: reply)):
+        at = _run(_page("shopping_assistant.py"))
+        at.chat_input[0].set_value("dinners")
+        _run(at)
+        _assert_inert(at)
+
+
+def test_the_assistant_panel_shows_the_plan_whole():
+    reply = {"reply": "Here are three dinners", "action": "search", "new_topic": True,
+             "search_query": "three dinners", "bundle_type": "recipe", "is_recipe": True,
+             "results": _plan_slots(), "meal_plan": _plan()}
+    with fake_http(_recs_api(chat=lambda body: reply)):
+        at = _run(_page("shopping_assistant.py"))
+        at.chat_input[0].set_value("three dinners")
+        _run(at)
+        html = "\n".join(_html(at))
+        assert "🍽️ Meal plan (6)" in html and 'class="cas-meal-plan"' in html
+        assert at.session_state["assistant__assistant_meta"]["meal_plan"] == _plan()
+        keys = _grid_ids(at)
+        assert keys[0] == "grid_chatpanel_meal_s_100" and "grid_chatpanel_meal2_105" in keys
+        assert "related_chatpanel_meal0_103" in api_keys(at)
+        _button(at, "grid_chatpanel_meal0_103").click()
+        _run(at)
+        _button(at, "detail_back_assistant").click()
+        _run(at)
+        assert "'grid_chatpanel_meal0_103'" in scripts(at)[0]
+
+
+def _plan_page(meals, results):
+    return search_payload(1, facets=None, bundle_type="recipe", is_recipe=True,
+                          results=results, pages=1, meal_plan={"meals": meals, "shared": []},
+                          interpreted_as=["x"])
+
+
+def test_each_section_follows_the_api_slot_order():
+    """The API orders a plan's slots (shared first, then each meal's own; within a group a
+    slot the reranker rejected comes last: meal_plan.order). Every section draws them in
+    THAT order, never the meals' ingredient order (2026-12-01 review: a rejected eggs slot
+    was drawn first in the shared section)."""
+    meals = [{"name": "Omelette", "ingredients": ["eggs", "spinach", "feta"], "missing": []},
+             {"name": "Fried rice", "ingredients": ["rice", "eggs", "peas", "soy sauce"],
+              "missing": []},
+             {"name": "Rice bowl", "ingredients": ["rice", "spinach", "tofu"], "missing": []}]
+    order = [("spinach", 101, 80), ("rice", 102, 80), ("eggs", 100, 30), ("feta", 103, 80),
+             ("soy sauce", 106, 80), ("peas", 104, 25), ("tofu", 105, 80)]
+    results = [_product(cid, source_intent=t, rerank_score=s) for t, cid, s in order]
+    with fake_http(FakeAPI(search=lambda p: _plan_page(meals, results))):
+        at = _run(_page("ai_search.py", {"ai__query": "ingredients for three dinners"}))
+        keys = _grid_ids(at)
+        assert keys == ["grid_meal_s_101", "grid_meal_s_102", "grid_meal_s_100",
+                        "grid_meal0_103", "grid_meal1_106", "grid_meal1_104",
+                        "grid_meal2_105"], keys
+        # the page draws exactly the API's order
+        assert [int(k.rsplit("_", 1)[1]) for k in keys] == [cid for _, cid, _ in order]
+
+
+def test_two_meals_of_one_name_still_share():
+    """Shared ingredients are keyed by meal INDEX: two meals named alike keep their shared
+    section, chip and "Also uses" caption, and are told apart on screen (2026-12-01
+    review: keyed by name, the banana was drawn under the first meal only and left the
+    second's section with no note)."""
+    meals = [{"name": "Smoothie bowl", "ingredients": ["banana", "oats", "milk"],
+              "missing": []},
+             {"name": "Smoothie bowl", "ingredients": ["banana", "greek yogurt", "berries"],
+              "missing": []}]
+    results = [_product(200 + i, source_intent=t) for i, t in
+               enumerate(["banana", "oats", "milk", "greek yogurt", "berries"])]
+    with fake_http(FakeAPI(search=lambda p: _plan_page(meals, results))):
+        at = _run(_page("ai_search.py", {"ai__query": "ingredients for two breakfasts"}))
+        keys = _grid_ids(at)
+        assert keys == ["grid_meal_s_200", "grid_meal0_201", "grid_meal0_202",
+                        "grid_meal1_203", "grid_meal1_204"], keys
+        html = "\n".join(_html(at))
+        assert 'class="cas-meal-chip">banana · 2 meals</span>' in html, html
+        assert '<div class="cas-meal-h">Smoothie bowl</div>' in html
+        assert '<div class="cas-meal-h">Smoothie bowl (2)</div>' in html
+        captions = [c.value for c in at.caption]
+        # (escape_md escapes the caption's parentheses)
+        assert any(c.startswith("Used in") and
+                   "Smoothie bowl · Smoothie bowl " + chr(92) + "(2" + chr(92) + ")" in c
+                   for c in captions), captions
+        assert len([c for c in captions if c.startswith("Also uses")]) == 2, captions
+        assert "2 meals from one shopping list. Ingredients two or more" in " ".join(captions)
+
+
+def test_the_blurb_names_the_shared_section_only_when_there_is_one():
+    """A plan whose meals share nothing draws no "Shared across your meals" section, so the
+    blurb does not promise one (2026-12-01 review)."""
+    meals = [{"name": "Omelette", "ingredients": ["eggs", "chives"], "missing": []},
+             {"name": "Rice bowl", "ingredients": ["rice", "tofu"], "missing": []}]
+    results = [_product(300 + i, source_intent=t) for i, t in
+               enumerate(["eggs", "chives", "rice", "tofu"])]
+    with fake_http(FakeAPI(search=lambda p: _plan_page(meals, results))):
+        at = _run(_page("ai_search.py", {"ai__query": "ingredients for two dinners"}))
+        captions = [c.value for c in at.caption]
+        assert "2 meals from one shopping list." in captions, captions
+        assert not any("Shared across" in c for c in captions), captions
+        assert "Shared across your meals" not in "\n".join(_html(at))
+        assert _grid_ids(at) == ["grid_meal0_300", "grid_meal0_301", "grid_meal1_302",
+                                 "grid_meal1_303"]
+    # one meal is no plan (the API's rule): the plain Shopping list, never "1 meals" --
+    # also on the Assistant's panel, as a chat refine could have left
+    reply = {"reply": "Done.", "action": "refine", "new_topic": False, "search_query": "q",
+             "bundle_type": "recipe", "is_recipe": True, "results": results[:2],
+             "meal_plan": {"meals": meals[:1], "shared": []}}
+    with fake_http(_recs_api(chat=lambda body: reply)):
+        at = _run(_page("shopping_assistant.py"))
+        at.chat_input[0].set_value("drop the rice")
+        _run(at)
+        html = "\n".join(_html(at))
+        assert "🧺 Shopping list (2)" in html and "Meal plan" not in html, html
+        assert not any("1 meals" in c.value for c in at.caption)
+
+
+def test_meal_css_is_its_own_and_wraps():
+    """The meal headings have their own class: the product page's .cas-h3 ("Product
+    details", "About this item") keeps its one rule (2026-12-01 review: a second .cas-h3
+    rule overrode it). Model text in the overview and headings wraps at 375 px."""
+    import ui_common
+
+    css = ui_common._SHOP_CSS
+    assert css.count(".cas-h3{") == 1, css.count(".cas-h3{")
+    for rule in (".cas-meal-h{", ".cas-meal-row{", ".cas-meal-chip{"):
+        body = css.split(rule, 1)[1].split("}", 1)[0]
+        assert "overflow-wrap:anywhere" in body, (rule, body)
+    assert ui_common.subheading_html("<b>x</b>") == '<div class="cas-meal-h">&lt;b&gt;x&lt;/b&gt;</div>'
+
+
+def test_a_bundle_without_a_usable_plan_renders_as_before():
+    """An API before 2026-12-01 (no meal_plan), a null plan and a malformed one: the
+    Shopping list as before, one grid, the pager when there are pages."""
+    slots = _plan_slots()
+    for extra in ({}, {"meal_plan": None}, {"meal_plan": {"meals": "x"}},
+                  {"meal_plan": {"meals": [{"name": "", "ingredients": []}]}},
+                  # one meal is no plan (two meals or none, the API's rule)
+                  {"meal_plan": {"meals": [{"name": "Omelette", "ingredients": ["eggs"],
+                                            "missing": []}]}}):
+        payload = search_payload(1, facets=None, bundle_type="recipe", is_recipe=True,
+                                 results=slots, pages=2, **extra)
+        with fake_http(FakeAPI(search=lambda p, d=payload: d)):
+            at = _run(_page("ai_search.py", {"ai__query": "ingredients to make pancakes"}))
+            assert _grid_ids(at)[:2] == ["grid__100", "grid__150"], (extra, _grid_ids(at))
+            assert "ai__pg_next" in api_keys(at), extra
+            html = "\n".join(_html(at))
+            assert "🧺 Shopping list" in html and 'class="cas-meal-plan"' not in html, extra
+            assert [t.value for t in at.text if t.value.startswith("• ")] == ["• x"]
+
+
+def test_meal_plan_view_and_overview_are_pure():
+    import ui_common
+
+    view = ui_common.meal_plan_view(_plan())
+    assert [m["name"] for m in view["meals"]] == ["Omelette", "Fried rice", "Rice bowl"]
+    for bad in (None, {}, {"meals": None}, {"meals": [1, "x"]}, "plan",
+                {"meals": [{"name": "  ", "ingredients": ["eggs"]}]}):
+        assert ui_common.meal_plan_view(bad) is None, bad
+    html = ui_common.meal_overview_html(ui_common.meal_plan_view(_plan(evil=True)))
+    assert "<img" not in html and "&lt;img src=x&gt;" in html
+    # colours only from SKIN tokens (test_skin_is_the_theme scans the whole stylesheet)
+    assert ".cas-meal-chip{" in ui_common._SHOP_CSS
 
 if __name__ == "__main__":
     _PLAIN_RUNNER = True

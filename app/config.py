@@ -211,6 +211,23 @@ TYPE_AWARE_RANKING = os.getenv("TYPE_AWARE_RANKING", "true").lower() in {"1", "t
 # part of the page_cache key. Recipe and setup bundles are unaffected.
 OUTFIT_BUNDLES_ENABLED = os.getenv("OUTFIT_BUNDLES_ENABLED", "false").lower() in {"1", "true", "yes"}
 
+# Meal plans (2026-12-01, the Nov 26 meeting: G1 "a quick, healthy breakfast ..." and G5
+# "three different meals without wasting ingredients" should show "the top three meals and
+# by each meal ... the combination of products that you can use and cross use"). A recipe
+# ask that names no single dish (app/meal_plan.asks_for_meals) gets RECIPE_MEALS_PROMPT,
+# which returns up to three meals that share ingredients; the page is the recipe bundle
+# (one card per ingredient) grouped as a shared section ("buy once") and one section per
+# meal, served whole on one page, with a `meal_plan` field. Several-meal phrasings no
+# recipe pattern routes are routed to the recipe bundle too (meal_plan.MEAL_PLAN_PATTERNS),
+# but only next to a cook word or an "ideas" / "plan" no other noun owns ("groceries for
+# three meals", "plan three vegetarian dinners", "dinner ideas"); a bare "dinners for the
+# week" keeps today's page (it may be a ready meal: MEAL_NOT_ROUTED in
+# tests/test_routing.py). Single-dish asks keep RECIPE_PROMPT
+# byte for byte. false = every recipe ask gets RECIPE_PROMPT, the routing and the page are
+# today's (`meal_plan` always null). Read as cfg.X at call time (an eval can flip it
+# in-process) and part of the page_cache key.
+MEAL_PLANS_ENABLED = os.getenv("MEAL_PLANS_ENABLED", "true").lower() in {"1", "true", "yes"}
+
 # Display band order of a flat page (app/main.py _flat_display / _relevance_groups),
 # 2026-10-19 owner call 1 (Sai). The 41-query apparel battery (two grader lenses) found
 # rows the reranker REJECTED (<= SPONSORED_MIN_RERANK_SCORE) average 0.32 on a 0-2 label
@@ -252,6 +269,35 @@ DEVICE_ROLE_RANKING = os.getenv("DEVICE_ROLE_RANKING", "true").lower() in {"1", 
 # LLM call. Fashion only: the key drops 1-2 digit numbers, which name models elsewhere
 # ("Series 7" / "Series 8"). false = one card per row, as before.
 VARIANT_COLLAPSE = os.getenv("VARIANT_COLLAPSE", "true").lower() in {"1", "true", "yes"}
+
+# Keyword Search shows ONE card per product (2026-12-01; the Nov 26 App review: "the same
+# thing repeated" on Keyword Search, and Niharika: repeats should not be there). Until then
+# /keyword_search paged raw BM25 rows, so one listing sold by two stores, a belt in six
+# sizes or a tea in three pack counts each took several seats ("men's leather belt": 10 of
+# 12 page-1 cards were two products; 53 redundant cards on pages 1-3 of 34 queries, 17
+# after, measured offline). Rows of one product (the same title; Fashion variants by search.style_key while
+# VARIANT_COLLAPSE is on; other rows of one store differing only by pack, unit quantity or,
+# outside Grocery, colour words -- model numbers kept) become one card, the rest listed in
+# its `variants`; paging and totals count cards, num_matched still counts rows. Groups are
+# built once with the keyword index (app/keyword_dedup.py); an ad is always its own card.
+# Read as cfg.X per request. false = the pre-2026-12-01 payload byte for byte (one card
+# per row; KEYWORD_FAMILY_CAP then does nothing either).
+KEYWORD_DEDUP = os.getenv("KEYWORD_DEDUP", "true").lower() in {"1", "true", "yes"}
+
+# ... and no product FAMILY fills a Keyword Search page (2026-12-01, PROVISIONAL pending
+# Sai / Niharika's confirmation: it reorders plain BM25 results). E6's page 1 was 7 Amazon
+# Echo listings -- different products, so KEYWORD_DEDUP merges none of them. N > 0 = at
+# most N cards of one family (brand, else store + department + item_category, or
+# product_type for Fashion) in any 12 consecutive cards of the first 144; an excess card
+# moves down, never out. Exempt: a family holding half of the first 36 cards, or one whose
+# brand the query names ("starbucks coffee"). An ad card never moves (it keeps its
+# KEYWORD_DEDUP place, so the cap never decides whether an ad is on page 1 and labelled).
+# Measured offline (0 LLM, page 1 at 12): E6 Amazon 7 -> 3; it changes page 1 on 4 of 34
+# review queries and 2 of 30 product-line queries, where it costs on-target cards:
+# "alexa" swaps 3 Echo Dots for a floodlight camera, a remote and a screen protector,
+# "levi's jeans" a jeggings card for a Levi's tee -- the owner call this knob waits on.
+# Acts only with KEYWORD_DEDUP on; read as cfg.X per request. 0 = off (BM25 card order).
+KEYWORD_FAMILY_CAP = int(os.getenv("KEYWORD_FAMILY_CAP", "3"))
 
 # The "No exact matches" banner (/search match_quality.weak). Contract C2 (2026-10-19):
 # weak = fewer than 4 rows judged above the floor, or a best score <= 55. N > 0 ALSO calls

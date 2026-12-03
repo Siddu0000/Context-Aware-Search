@@ -164,13 +164,19 @@ def _render_results():
         int(total) if total is not None else len(results), sget("query") or "",
     ))
     st.html(heading_html("Results"))
-    if total is None or matched > int(total):
+    # Only an API without totals needs the match count (it pages nothing). Since
+    # 2026-12-01 (KEYWORD_DEDUP) the totals count PRODUCTS and num_matched still counts
+    # listings, so "more matched than shown" is every page with a repeat merged: a
+    # pipeline number, shown with Developer details only
+    if total is None:
         st.caption(f"**{matched:,}** products contain these keywords.")
     if show_debug:
+        listings = (f" · {matched:,} matching listings shown as {int(total):,} products"
+                    if total is not None and matched > int(total) else "")
         st.caption(
             f"Developer details — top BM25 relevance "
             f"{data.get('top_relevance', 0):.2f} · top-result term coverage "
-            f"{data.get('top_coverage', 0):.0%}"
+            f"{data.get('top_coverage', 0):.0%}{listings}"
         )
     if not results:
         st.warning("No products found.")

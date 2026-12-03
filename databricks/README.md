@@ -43,9 +43,9 @@ products_enriched.csv --01--> dev.cas.products (search_text, text_hash, catalog_
 | `05_compare_llms.py` | `list_models()`, `run([...])` — intent gen + rerank; `control()` = no-LLM baseline | 36 / 32 per model (keyword / context); control 0 | — |
 | `06_compare_translators.py` | query_expansion vs hyde vs hybrid, rerank off | 18 / 16 per mode (keyword / context) | — |
 | `07_calibrate_threshold.py` | calibrates `MIN_RESULT_RELEVANCE` for the VS score scale | ~28 keyword / ~26 context | — |
-| `08_llm_smoke.py` | LLM-only acceptance check: every LLM call site once with the configured model (translator + bundles, rerank incl. a typed clothing window under the `[product_type]` constraint -- since 2026-10-19 9 annotated rows with `subtype=` / `audience=` and the guest `[occasion]` constraint too, WARN on a type or guest cap above 40 -- chat assistant, cross-sell, injection x3; since 2026-10-27 the watch-gift and laptop translator rows and the device-gift rerank window with its ` \| role=` marks), asserting no fallback, no JSON-mode/temperature downgrade. Runs with the LLM memo OFF (2026-10-27): a row a memo hit answered FAILs. Rows listed in CLAUDE.md ("Running the eval on Databricks") | 43 (~55K tokens, estimated) | — (**no index needed**) |
+| `08_llm_smoke.py` | LLM-only acceptance check: every LLM call site once with the configured model (translator + bundles, rerank incl. a typed clothing window under the `[product_type]` constraint -- since 2026-10-19 9 annotated rows with `subtype=` / `audience=` and the guest `[occasion]` constraint too, WARN on a type or guest cap above 40 -- chat assistant, cross-sell, injection x3; since 2026-10-27 the watch-gift and laptop translator rows and the device-gift rerank window with its ` \| role=` marks; since 2026-12-01 the meal-plan translator row "meal plan: three easy dinners" and a routing WARN on the pancakes row), asserting no fallback, no JSON-mode/temperature downgrade. Runs with the LLM memo OFF (2026-10-27): a row a memo hit answered FAILs. Rows listed in CLAUDE.md ("Running the eval on Databricks") | 44 since 2026-12-01, was 43 (~55K tokens, estimated) | — (**no index needed**) |
 | `09_deploy_app.py` | the Databricks App: `export_catalog()` `stage()` `app_create()` `app_grant()` `app_deploy()` `app_share()` `app_status()` `app_stop()` `app_start()` `app_costs()`; since 2026-10-27 `app_create()` / `app_grant()` also create and grant the memo volume `dev.cas.app_state` | 1 tiny check per App start (+ each new shopper search; a repeat replays from the memo) | **App ≈ 0.5 DBU/h (Medium) while RUNNING**, plus the index |
-| `10_page_eval.py` | `run()`: the APP-PATH page-type eval (`eval/eval_page_types.py` through `app.main.search`, page 1 as the App shows it): product types in the top 4 / 12 of clothing asks, bridal wear on a bridal ask, outfit slot order (outfit knob on only), setup components, routing, collisions keep their vertical; `mode="both"` (default) = `TYPE_AWARE_RANKING` off then on, the LLM output replayed into the on arm; the CSV records `rejects_after_tail`, `variant_collapse`, `prompts_sha` (2026-10-19); since 2026-10-27 the 10 'device' rows (`core_top4` / `core_top12` / `first_core`), and it switches the LLM memo off (refusing to start if it stays on). Needs FastAPI (not in Cell 1) | ~100-145 per repeat (48 queries; ~0.24-0.38M tokens, estimated) | — (index ONLINE) |
+| `10_page_eval.py` | `run()`: the APP-PATH page-type eval (`eval/eval_page_types.py` through `app.main.search`, page 1 as the App shows it): product types in the top 4 / 12 of clothing asks, bridal wear on a bridal ask, outfit slot order (outfit knob on only), setup components, routing, collisions keep their vertical; `mode="both"` (default) = `TYPE_AWARE_RANKING` off then on, the LLM output replayed into the on arm; the CSV records `rejects_after_tail`, `variant_collapse`, `prompts_sha` (2026-10-19); since 2026-10-27 the 10 'device' rows (`core_top4` / `core_top12` / `first_core`), and it switches the LLM memo off (refusing to start if it stays on); since 2026-12-01 every run also fetches page 2 of each query (from page_cache, 0 LLM calls; a run that is not is flagged) and writes 20 more columns (`device_gate`, `core_top24`, `n_meals` ...), and `precall()` runs the pre-call review check (see "Pre-call check (10 precall())"). Needs FastAPI (not in Cell 1) | ~100-145 per repeat (48 queries; ~0.24-0.38M tokens, estimated); `precall()` 44-88 (~77-121K tokens, estimated) | — (index ONLINE) |
 | `11_idle_guard.py` | `check()` (dry run: reports what it would do) / `check(dry_run=False)`: after 3 idle days (no `queryIndex` in `system.access.audit`, no rebuild) stops the App and runs `02 pause()`. Assumptions UNVERIFIED (see "Idle teardown") | 0 | the job's compute while it runs |
 | `12_determinism.py` | `run()`: `eval/check_determinism.py` on Vector Search (2026-10-27): per query, cold runs of pages 1 + 2 and the top card's product page; with the memo ON (in a scratch folder, never the App's) runs 2..N must equal run 1 with 0 provider calls; `run(memo=False)` reports the model's raw stability; `cleanup(folder)`. See "Determinism check (12)". Needs FastAPI (as 10) | memo on: run 1 ~63 (21 queries; ~0.11M tokens, estimated), runs 2+ 0 | — (index ONLINE) |
 | `app_bundle/` | what `stage()` puts at the App's root: `app.yaml` (env; since 2026-10-27 `LLM_MEMO` + `LLM_MEMO_DIR` on the memo volume), `run_app.py` (starts FastAPI + Streamlit; carries the UI theme, see "Deploy the App"), `requirements.txt` (exact pins, no torch) | — | — |
@@ -247,6 +247,11 @@ byte-identical. Pulling the current branch measures 2026-10-14, -15, -19 and -27
 the type-aware change alone, check out commit f75b3a6 (its before: 1174089; 34 page-eval
 queries there); the 2026-10-15, 2026-10-19 and 2026-10-27 rounds have no commit of their own
 yet (uncommitted when this was written): record their commits here when they land.
+The 2026-12-01 round (the Nov 26 App review: E2's device catalog fill, meal plans for G1 / G5,
+Keyword Search dedup for E6, the pre-call check; PENDING Sai / Niharika confirmation,
+uncommitted when this was written) needs none of them either: the device top-up reads the
+loaded catalog frame and the keyword product groups are built with the keyword index at
+start-up. Pulling the current branch measures it together with the earlier rounds.
 
 With the index ONLINE:
 ```python
@@ -259,7 +264,7 @@ os.environ.pop("EVAL_QUERIES_JSON", None)
 
 # Pull the branch, dbutils.library.restartPython(), Cells 1-2 again (Cell 1 + "fastapi==0.136.3"
 # for 10 and 12). Then, in this order:
-# LLM acceptance (43 calls, no index needed; runs with the LLM memo off)
+# LLM acceptance (44 calls since 2026-12-01, no index needed; runs with the LLM memo off)
 exec(open("databricks/08_llm_smoke.py").read()); run()
 
 # App-path page eval: knob off then on, the LLM output replayed (~100-145 calls, 48 queries)
@@ -273,6 +278,10 @@ exec(open("databricks/12_determinism.py").read()); verdicts = run()
 exec(open("databricks/10_page_eval.py").read())
 csv_path, rows = run(mode="on", queries="data/complex_queries.json")
 from eval import score_complex_queries as scq; print(scq.render(scq.score(rows)))
+
+# Pre-call review check (2026-12-01; "Pre-call check (10 precall())" below): 11 queries x 2
+# repeats, mode "on" (~44-88 calls, ~77-121K tokens, ESTIMATED) + Keyword Search (0 LLM)
+exec(open("databricks/10_page_eval.py").read()); csv_path, rows, verdict = precall()
 
 # The same 04 x3 -- the after runs carry MLflow param prompts_sha, pre-2026-10-14 runs don't
 os.environ["EVAL_QUERIES_JSON"] = "data/eval_queries_context.json"
@@ -324,17 +333,40 @@ P@10 / MRR means before vs after (gaps under ~0.05 P@10 on 16 queries are a tie,
   `core_top4` / `core_top12` / `first_core`. Watches sit in Fashion AND Electronics, so whether
   the device gate acts can differ between gte-large-en and the local gte-small; a gate that
   dropped the ask logs "Device-role ranking: device ask dropped (minority_pool | no_core_rows)"
-  (no CSV column). `DEVICE_ROLE_RANKING` acts only inside `TYPE_AWARE_RANKING`, so 10's off
-  arm has no device ordering; a true before also needs `app/device_role.py` and
-  `app/catalog_taxonomy.py` copied in for the core columns (10's docstring). 12: "Determinism
+  (no CSV column then; since 2026-12-01 the `device_gate` column, next bullet, and the line
+  adds counts: `core_pool=N, read_in=N`). `DEVICE_ROLE_RANKING` acts only inside
+  `TYPE_AWARE_RANKING`, so 10's off arm has no device ordering; a true before also needs
+  `app/device_role.py` and `app/catalog_taxonomy.py` copied in for the core columns (10's
+  docstring). 12: "Determinism
   check (12)" below. Rerank-on numbers do not compare across 2026-10-27: QE prompt 94fffb8d ->
   d3e184c6, rubric 8e7b7f67 -> 089fb621, `row_text_case` 'original+fine_fields+role', and
-  `prompts_sha` (0af957a6337a now) also hashes the cross-sell prompt, so it differs from every
-  earlier run's even where no prompt changed. Locally (Groq qwen3.8-27b, 1 sample, memo off)
+  `prompts_sha` (0af957a6337a on that round's tree; 1aee3c86f3aa from 2026-11-19, 4e7900006a79
+  from 2026-12-01) also hashes the cross-sell prompt, so it differs from every earlier run's
+  even where no prompt changed. Locally (Groq qwen3.8-27b, 1 sample, memo off)
   "gift for a vintage watch collector" went from 0 to 12 of 12 watches on page 1 and 9 plain
   device asks from 0.86 to 0.94 core share in the top 12 (the 2026-10-27 session archive, an
   `oct27/` folder in that session's TEMP scratchpad on the dev laptop); nothing yet on
   gte-large-en + Qwen3-Next.
+- **2026-12-01 (the Nov 26 App review: E2, G1 / G5, E6)**: in 08, translator "meal plan: three
+  easy dinners" (`MEAL_PLANS_ENABLED`, `RECIPE_MEALS_PROMPT`, a query that is neither G1 nor G5:
+  FAIL unless a recipe bundle with ingredients; WARN on fewer than 2 meals, no ingredient two
+  meals share, a meal ingredient missing from the reply's `search_terms`, or the knob off), and
+  "recipe bundle" (pancakes) WARNs if the app sent one named dish the meal-plan prompt (a routing
+  check: no model reply can cause it). In 10, `device_gate` (`acted:normal` / `acted:drifted` /
+  `dropped:minority_pool` / `dropped:no_core_rows`, read from app.main's "Device-role ranking:"
+  line; else `none` (no device ask, or an accessory ask), `n/a` (a bundle), `off` (a knob off),
+  `nolog` / `nocapture` (no line was read)) and `topped_up` (rows the catalog top-up read in).
+  E2 showed camera gear on the App (gte-large-en) at the Nov 19 review (camera batteries, a
+  tripod) and digital cameras at the Nov 26 one; that its pool drifted is inferred from
+  screenshots (the App's intents and pool were never recorded), so there E2 should read
+  `acted:drifted` with rows topped up, where the local run (gte-small, Groq qwen3.8-27b, 1
+  sample) read `acted:normal`, 10 rows topped up.
+  Rerank-on numbers: `prompts_sha` moved 1aee3c86f3aa -> 4e7900006a79 by ADDING
+  `RECIPE_MEALS_PROMPT` (a36ed789); QE d3e184c6, RECIPE 9b2ac554, SETUP b8b7b8bf, the rubric
+  089fb621 and `row_text_case` are unchanged, so compare the per-prompt shas across that date,
+  not the digest. Of the repo's query strings (every `data/*.json` set and bank: 2,362 by the
+  round's count), only G1 and G5 are sent the meal-plan prompt, and none changes route against
+  the knob off (offline, 0 LLM).
 
 **`RERANK_INPUT_K` stays 15 (owner call 8, 2026-10-19), here too.** 24-30 on Databricks is an
 open owner item (CLAUDE.md, Open work; its estimated quality and token cost:
@@ -353,8 +385,9 @@ through `vs_shim` (gte-large-en Vector Search + the workspace LLM): per query, `
 (page_cache, the degraded store and the /product cache cleared before each) of page 1, page 2
 and the top card's product page with its recommendations. With the memo on, every run must
 equal run 1 (catalog_index lists, intents, constraints, bundle type, facets, match quality, ad
-labels, cross-sell / upsell) and runs 2..N must make 0 provider calls; the table names the
-fields that differ, per run. Needs the index ONLINE and FastAPI (as 10).
+labels, cross-sell / upsell; since 2026-12-01 also a meal ask's `meal_plan`) and runs 2..N must
+make 0 provider calls; the table names the fields that differ, per run. Needs the index ONLINE
+and FastAPI (as 10).
 ```python
 exec(open("databricks/12_determinism.py").read())
 verdicts = run()                       # the 21 default queries x 3 runs, memo ON (scratch folder)
@@ -389,6 +422,73 @@ cleanup("/Volumes/dev/cas/evals/determinism/<you>/<time>")
   intents and queries Vector Search. The printed totals are the real calls and tokens. Locally
   (Groq qwen3.8-27b, 6 queries, `--memo on --runs 3 --subprocess`, 2026-10-30) the check PASSed
   6 of 6: run 1 made 18 calls and 30,613 tokens, runs 2-3 were identical with 0 provider calls.
+
+## Pre-call check (10 precall(), 2026-12-01; NOT yet run on the workspace)
+
+The Nov 26 App review (Sai + Niharika) asked for these checks before every review call ("all
+these checks you should be doing before we come to the call"). `precall()` =
+`run(mode="on", repeats=2, queries="data/review_queries.json")`, rerank on, memo off, scored by
+`eval/score_review_queries.py` against `data/review_queries_meta.json`: 11 rows -- the six Nov
+19 review queries (F5, F7, G1, G5, E2, E6), the Oct 27 meeting queries (M1 the watch gift, M2
+"black dress", M3 "power bank for camping") and two do-no-harm guards (X-F7 "floral summer
+dress", X-E2 "electrolyte tablets") -- on pages 1 and 2. Then Keyword Search on the 9 rows
+with keyword bars (not the two guards), pages 1 and 2 as `/keyword_search` serves them (0 LLM;
+the first call builds the keyword engine on the loaded catalog, BM25 plus the product groups,
+50-61 s on the laptop in the 2026-12-01 runs, unmeasured on a cluster), a config parity
+block, and F7's eyeball strip (its 24 cards of pages 1-2 per repeat, with their pictures,
+through the notebook's `displayHTML`). Needs the index ONLINE and FastAPI (as 10).
+Where it sits: after `09 stage()` → `app_deploy()` of the Nov 26 fixes ("Deploy the App",
+"After pulling 2026-12-01"), and again before each stakeholder call.
+```python
+exec(open("databricks/10_page_eval.py").read())
+csv_path, rows, verdict = precall()        # repeats=2, rerank on
+verdict["state"], verdict["fail"], verdict["known"]
+```
+- **The verdict** (one printed line, `VERDICT: <state> (n FAIL[: ids]; n KNOWN[: ids]; n SKIP
+  ...)`; `verdict["ready"]` is True for READY only): READY = every bar passes or fails only as a
+  row's known residual; NOT READY = a FAIL that is not KNOWN; INCOMPLETE = nothing FAILs but the
+  keyword check did not run or raised (its exception type is printed, the AI-search verdict is
+  kept). The local CLI (`python -X utf8 -m eval.score_review_queries --run`) exits 0 / 1 / 3,
+  and 2 on bad arguments. A bar passes only if EVERY repeat passes (the App may have pinned the
+  bad sample). `valid` -- no fallback or partial stage, not no_match, the rerank ran, the
+  expected routing, 0 memo hits, page 2 from page_cache at 0 LLM calls -- is never excused.
+  KNOWN today: E6's one bad card (the unjudged tail at `RERANK_INPUT_K` 15), M1's WOCCI 20mm /
+  22mm band pair on Keyword Search (at most 1 repeat, WOCCI titles only), M3's page-quality bars
+  (the e12 drift, CLAUDE.md Open work).
+- **What the bars read**: `eval/eval_page_types.py`'s 2026-12-01 columns, which every 10 `run()`
+  now writes: `meal_plans` (the knob), `total_results`, `p2_llm_calls`, `context_fit_top24`,
+  `items_bad_top24`, `vertical_top24`, `core_top24`, `judged_top12`, `judged_top24`,
+  `dup_exact_top24`, `head_repeat_top12`, `head_repeat_key`, `device_gate`, `topped_up`,
+  `excluded_rows`, `n_meals`, `meals_shared`, `meals_empty`, `images_top24`, `titles_top24`.
+  "top24" = the cards of pages 1 and 2 as served (a meal plan's page 1, served whole, counts
+  every card); `n_meals` counts meals that show a product, `meals_empty` the named ones with
+  none. E2: `core_top4` >= 0.75, the first card a phone, `core_top24` >= 0.75, `device_gate`
+  acted (normal or drifted). G1 / G5: 2-3 meals (G5 exactly 3, at least one shared ingredient),
+  no empty meal. X-E2: the gate must not act.
+- **What a READY does not show**: the run samples the model fresh with the memo off, on THIS Git
+  folder's code; the App replays its memo-pinned replies, on the code it was staged from. So look
+  at each review query once in the App afterwards and compare page 1 by eye; on a mismatch purge
+  that query from the App's memo ("After pulling 2026-12-01" below) and restart the App. Set the
+  parity block (this process's `prompts_sha`, `catalog_fp`, models and knobs) beside the App's
+  `Effective config:` line in `/logz` (`llm_memo` and the spelling of `llm_base_url` differ by
+  design); it carries no code version, so stage the App from the commit you run this from. The
+  eyeball strip is for what no title shows: F7's "isn't floral" is matched on the title, colour
+  and material only (`app/exclusions.py`), so a floral print only the image shows is not
+  caught.
+- **Cost, ESTIMATED**: 22 runs x 2 LLM calls (up to 4 under the one-retry rule) = 44-88 calls,
+  ~77-121K tokens, ~4-6 min of LLM time, plus the keyword engine build. The printed totals are
+  the real ones.
+- **Privacy**: its CSV on the Volume, the console report and the eyeball strip quote product
+  titles, image links and the run's intents: keep them out of shared places, like every eval
+  CSV.
+- **Locally** (2026-12-01, Groq qwen3.8-27b, gte-small, memo off, `RERANK_INPUT_K` 15, 1 repeat,
+  each query run on its own): `VERDICT: READY (0 FAIL; 3 KNOWN: E6, M1, M3; 0 SKIP)`, 23 provider
+  calls, 55,671 tokens; X-F7 fell back once on a Groq rate limit and was re-run. That run
+  predates the day's last two fixes (the page-2 device fill with E2's `core_top24` bar, the
+  meal-routing widening): on it E2's pages 1 + 2 held 15 phones of 24 (`core_top24` 0.625,
+  computed afterwards): page 2 drifted after the 15th phone into a tablet and cameras
+  (`items_bad_top24` 2), which no bar then caught. Re-run alone afterwards, E2's pages 1 + 2
+  were 24 of 24 phones. No full `precall()` since, and nothing on gte-large-en + Qwen3-Next.
 
 ## Deploy the App (09)
 
@@ -494,7 +594,9 @@ items", the Electronics and Grocery rail; NOT yet run on the workspace): `stage(
 - **Check after the start**: `/logz` shows `Start-up check memo: OK`, and its `Effective config:`
   line (also `/healthz` → `config`) reads `prompts_sha=0af957a6337a` and
   `row_text_case=original+fine_fields+role`, as the laptop's does; a different sha means other
-  prompts. The `X-LLM-Memo-Hits` response header counts the replies a request replayed.
+  prompts. (The digest on later trees: 1aee3c86f3aa from 2026-11-19, 4e7900006a79 from
+  2026-12-01, below.) The `X-LLM-Memo-Hits` response header counts the replies a request
+  replayed.
 - **Also in this round**: the bundle pins `pydantic==2.13.4`, `starlette==1.2.1` and
   `httpx==0.28.1`; `STREAMLIT_THEME_FLAGS` gained `--theme.sidebar.backgroundColor #FFFFFF`;
   `APP_SOURCES` is a glob plus an AST walk that stages any other repo module the App imports (0
@@ -508,26 +610,148 @@ items", the Electronics and Grocery rail; NOT yet run on the workspace): `stage(
   `overwrite=False`), the memo's latency on `/search`, the Python 3.11 runtime, and 08's new
   rows, 10's device rows and 12 on Qwen3-Next.
 
+**After pulling 2026-12-01** (the Nov 26 App review: E2's device catalog fill, meal plans for
+G1 / G5, Keyword Search dedup for E6; PENDING Sai / Niharika confirmation, uncommitted, NOT yet
+deployed or run on the workspace): `stage()` → `app_deploy()`, purge E2 / G1 / G5 from the
+App's memo and restart ("The App's memo after the redeploy" below), then `precall()`
+("Pre-call check (10 precall())") before the next review call. Until the redeploy the App
+serves none of these fixes. (The Nov 26 review saw F7 work on the App, so a tree with the
+2026-11-19 fixes had been deployed by then: a meeting fact, not checked from here.)
+- **Nothing to re-run on the data side, no new grant**: no `export_catalog()`, `01`, `02` or
+  re-embed. The three new modules (`app/device_catalog.py`, `app/meal_plan.py`,
+  `app/keyword_dedup.py`) sit under `app/`, which `APP_SOURCES` stages, and import only the
+  standard library, numpy, pandas and repo modules: no new pin.
+- **E2 (device asks)**: a device ask whose pool holds fewer than 2 x `RERANK_INPUT_K` (30) of
+  the device's own rows gets them read straight from the loaded catalog frame
+  (`app/device_catalog.py`: core rows by `device_role.is_core`, ranked by BM25 over their titles
+  against the intents and the query, then Bayesian rating), with no embedding or Vector Search
+  call; on a pool the family leads, only titles carrying one of the shopper's own words besides
+  the device noun come in. It replaces the 2026-11-19 top-up (one more `search_products` call
+  for the words "smartphone", which found 3 core phones of 30 on gte-small). When retrieval
+  gave fewer than `RERANK_INPUT_K` (15) core rows (a drifted pool, or a short one), the rows
+  read in fill the window's core tier and are judged; when it gave 15 or more they never take a
+  seat and, with retrieval's own unseated core rows, lead the unjudged band behind the judged
+  rows (E2 locally: page 1 10 judged above 40 and 2 unjudged, page 2 12 unjudged phones, 10 rows
+  read in). A word the shopper negated ("I don't want a flagship-priced phone") never brings a
+  row in (`device_role.negated_words`); it matches title words only (E2's are "flagship" and
+  "priced"). Locally (Groq qwen3.8-27b, gte-small, memo off, 1 sample): E2 pages 1 + 2 24 of 24
+  phones, `path=normal`, 10 rows topped up, page 2 at 0 LLM calls; page 2 still showed a former
+  flagship whose title does not say so, the reranker scored one 82 on page 1, and 23 of the 24
+  phones were one brand (one unblinded read of the titles; the implied negation is an owner
+  question). On the App E2 takes the drifted path (inferred: "Measuring on Qwen",
+  2026-12-01): untested live. `/logz`: `Device-role ranking: device ask acted (path=normal|drifted,
+  core_pool=N, topped_up=N, core_window=N)` (counts only, never the family).
+- **Meal plans (G1 / G5)**: `MEAL_PLANS_ENABLED` (default true). A recipe ask that names no
+  single dish gets `RECIPE_MEALS_PROMPT` (up to three meals that share ingredients; a single-dish
+  ask keeps `RECIPE_PROMPT` byte for byte), and several-meal phrasings no recipe pattern routed
+  ("groceries for three meals", "what groceries do I need for a week of healthy lunches") go to
+  the recipe bundle too; a bare "dinners for the week" (no word that says the shopper cooks)
+  stays a general search, and a general-prompt reply that sets `bundle_type` recipe gets one
+  list, no plan. `/search` returns a `meal_plan` field, and the page (shared ingredients first,
+  then one section per meal) is served whole on page 1. Locally (same conditions): G1 and G5 3
+  meals each (G1 1 shared ingredient, G5 4); "what groceries do I need for a week of healthy
+  lunches" 3 meals, 4 shared, 21 slots on one page for 15 rerank seats: 7 slot primaries
+  unjudged, 3 of them shared (2 never seated; and a non-food eye-pad listing the reranker left
+  out led the cucumber slot, the page's first card). Owner questions: the window's order for a
+  plan, and omitted rows read as rejected.
+- **Keyword Search (E6)**: `KEYWORD_DEDUP` (default true) shows one card per product, the rest
+  under `variants` (one title from several stores; Fashion colour / size variants while
+  `VARIANT_COLLAPSE` is on; one store's rows differing only by pack, unit quantity or, outside
+  Grocery, colour words, model numbers kept apart), and paging and totals count cards.
+  `KEYWORD_FAMILY_CAP` (default 3, PROVISIONAL: it reorders plain BM25 results) keeps at most 3
+  cards of one product family in any 12 consecutive cards of the first 144, an excess card
+  moved down, never out; an ad is always its own card and the cap never moves it. Measured
+  offline (0 LLM, page 1 at 12): E6's Amazon cards 7 -> 3; redundant cards on pages 1-3 of 34
+  queries 53 -> 17. The cap changes page 1 on 4 of those 34 and 2 of 30 product-line queries
+  and costs on-target cards there ("alexa" 3 Echo Dots, "levi's jeans" 1): the owner call it
+  waits on.
+- **app.yaml sets none of the three knobs**, so the App runs the defaults (meal plans on, dedup
+  on, cap 3). REVERT on the App: an env entry in `app_bundle/app.yaml` (`MEAL_PLANS_ENABLED`
+  "false", `KEYWORD_DEDUP` "false" or `KEYWORD_FAMILY_CAP` "0"), then `stage()` →
+  `app_deploy()`. The device fill has no knob of its own: it acts only with
+  `DEVICE_ROLE_RANKING` on.
+- **Start-up**: two new steps after the catalog load, each logging counts and seconds only:
+  `Device top-up: 7 families indexed in X.Xs (N core rows).` (0.8-1.9 s on the laptop; a
+  failure is a warning, and each family then builds on its first ask) and `Keyword product
+  groups built in X.Xs: ...` (~+11-17 s on the laptop; RSS +49 MB, one local measurement, next
+  to the App's 1,486 MB catalog + keyword index). Both unmeasured on the App's 2 vCPU.
+  Notebooks (10, its `precall()`, 12) run no start-up hook: there each family builds on its
+  first device ask (0.05-0.6 s on the laptop), in that query's `ms_total` (the top-up runs after
+  the timed retrieve stage).
+- **Check after the start**: `/logz` shows both lines, and `Effective config:` (also `/healthz`
+  → `config`) reads `prompts_sha=4e7900006a79` (moved from 1aee3c86f3aa by ADDING
+  `RECIPE_MEALS_PROMPT`; no existing prompt changed), `meal_plans=True`, `keyword_dedup=True`,
+  `keyword_family_cap=3`.
+- **The App's memo after the redeploy**: a memo key holds each prompt's bytes and the case- and
+  space-folded query. G1 and G5 are now sent `RECIPE_MEALS_PROMPT`: new keys, a fresh call. E2's
+  translation (the QE prompt is unchanged) replays whatever intents the App pinned at the
+  reviews; the drifted path opens only if most of those intents name the phone
+  (`main._intents_name_device`). So the deploy step (CLAUDE.md Open work, "Owed from the
+  2026-12-01 round") purges E2 -- and G1 / G5, whose old entries now go unused -- right after
+  `app_deploy()` and restarts the App: E2's first look after the redeploy is a fresh sample.
+  Later, E2 showing cameras with a `/logz` line "device ask dropped (minority_pool, ...)" means
+  a pinned sample whose intents do not name the phone: purge E2 and restart. A rerank whose
+  window changed is a new key. Keyword Search makes no LLM call. To see
+  a fresh sample of one review query: `python -m app.llm_memo purge --query "..."` with
+  `LLM_MEMO_DIR=/Volumes/dev/cas/app_state/llm_memo` set for that command only (it prints
+  counts), then `app_stop()` + `app_start()`: a running App keeps purged replies in memory and in
+  page_cache.
+- **Never run on the workspace**: all of the above, 08's meal-plan row and `precall()` on
+  Qwen3-Next, E2's drifted path on gte-large-en, the two start-up builds on 2 vCPU, and the
+  meal-plan page and deduplicated keyword cards in the App's UI.
+
 `app_deploy()` / `app_start()` check BEFORE starting (billed) compute: the export matches
 `dev.cas.products` row for row (else `export_catalog()`), the index is ONLINE with the same
 row count, and `stage()` ran. A deploy that fails stops the compute it started; one that
 starts but crashes prints `STILL BILLING`. They refuse an App another user created
 (`CAS_APP_NAME` picks another name), and `app_share()` refuses "account users".
 
-What can go wrong, and where it shows:
-- `/logz` `Start-up check index FAILED` → index paused/deleted or SELECT missing: `resume()`,
-  `app_grant()`, then `app_stop()` + `app_start()`.
-- `Start-up check embedding/llm FAILED ... PERMISSION` → the App lacks CAN QUERY: in the
-  App's page, Edit → Resources → Serving endpoint → Can query (needs CAN MANAGE on it).
+What can go wrong, and where it shows (with the 2026-12-01 code staged, a FAILED line,
+`/healthz` `checks`, `errors[].detail` and an LLM stage's failure line carry the exception type,
+the HTTP status and codes, never the SDK's or the provider's message -- no host, email, principal
+or account id; until the next `stage()` -> `app_deploy()` the App's lines still read `<Type>:
+<the message's first 200 characters>`; CLAUDE.md Decisions: provider error text redacted):
+- `/logz` `Start-up check index FAILED: index does not exist (02 pause() deleted it? run
+  resume())` → index paused/deleted; `... FAILED: PermissionDenied (code PERMISSION_DENIED
+  ...)` → SELECT missing: `resume()` / `app_grant()`, then `app_stop()` + `app_start()`.
+- `Start-up check embedding/llm FAILED: PermissionDeniedError: HTTP 403 (code
+  PERMISSION_DENIED, missing CAN_QUERY, on serving_endpoint)` → the App lacks CAN QUERY: in the
+  App's page, Edit → Resources → Serving endpoint → Can query (needs CAN MANAGE on it). `(code
+  PERMISSION_DENIED, hint unity_gateway_required)` → the App calls a pay-per-token endpoint
+  under Enforce Unity Gateway: app.yaml `OPENAI_BASE_PATH` `/ai-gateway/mlflow/v1`, as in Cell 2.
+  `hint unknown_field_seed` → a seed reached a Databricks endpoint (the app sends none to a
+  `serving-endpoints` or `/ai-gateway/` URL: check the base path). A `missing <PRIVILEGE>, on
+  <kind>` part appears only when the message names the grant in a wording the code knows
+  (checked against fakes, not the real SDK); the refused object itself is never shown:
+  reproduce it in a notebook as the App's principal would.
+- `Start-up check llm FAILED: LLMError: OPENAI_AUTH=databricks: OPENAI_BASE_URL must be the SDK
+  host + /ai-gateway/mlflow/v1 or + /serving-endpoints (SDK host: <kind>; OPENAI_BASE_URL:
+  <kind>).` → the derived base URL is not on the App's DATABRICKS_HOST: check app.yaml's
+  `OPENAI_BASE_PATH` and that nothing sets OPENAI_BASE_URL (a kind is "a workspace URL
+  (adb-<id>)", "another Databricks host", "not Databricks", "unset" or "the SDK host, no
+  path"; the host itself is never printed).
 - `/logz` `Start-up check memo FAILED` → the memo volume is missing or the App lacks WRITE
   VOLUME on it: `app_grant()`, then `app_stop()` + `app_start()`. The App still serves; it only
   stops repeating searches across restarts. Each new search reads and writes that volume through
   the Files API (latency unmeasured on the App): if `/search` is slow, `LLM_MEMO: "false"` in
   app.yaml is the revert.
 - A bad reply stays pinned: the memo keeps the FIRST reply a stage accepted, good or bad, until
-  `python -m app.llm_memo purge` (e.g. `--query`) removes it and the App restarts.
+  `python -m app.llm_memo purge` (e.g. `--query`) removes it and the App restarts. Since
+  2026-12-01 that includes a meal-plan reply whose meals were unusable but whose ingredient list
+  was fine: that query shows no plan until purged.
+- Found and FIXED 2026-12-01 (not yet deployed: the App runs the old code until the next
+  `stage()` -> `app_deploy()`): an LLM stage's failure line in `/logz` and its
+  `errors[].detail` carried the first 200 characters of the provider's error message (a Groq
+  rate-limit 429 names the account's organisation ID). Now they read like the lines above, e.g.
+  `RateLimitError: HTTP 429 (code REQUEST_LIMIT_EXCEEDED, limit ITPM)`; the /search and
+  /unified_search 500s log a summary and file:line frames, no traceback. Still a traceback
+  with its message: an uncaught error in `/product`, `/chat` outside its searches,
+  `/keyword_search`, `/feedback`; run_app.py's first line and `Effective config:` name the
+  workspace URL. Keep `/logz` out of shared places.
 - The UI says "could not reach the search service" for the first minute after a start:
-  the backend is still loading the catalog and keyword index (~30-60 s).
+  the backend is still loading the catalog and keyword index (~30-60 s before 2026-12-01; the
+  keyword product groups now add ~11-17 s and the device top-up index 0.8-1.9 s on the laptop,
+  both unmeasured on the App).
 - The App is internal-only: the catalog is Amazon Reviews 2023 (research licence).
 
 ## Cost guardrails (treat as rules)
@@ -564,6 +788,14 @@ What can go wrong, and where it shows:
   gpt-oss-20b, context set), the rubric by ~165 per rerank call (size estimate); locally (Groq
   qwen3.8-27b, pages 1 + 2, 1 sample each) the 14 electronics queries both runs share averaged
   5,113 tokens a query against 4,649 on the pre-round code (2026-10-27).
+- **2026-12-01 notebook steps, ESTIMATED (none run on Qwen yet):** 08 = 44 LLM calls (the
+  meal-plan row), ~3.7 min, ~55K tokens; `precall()` = 44-88 calls, ~77-121K tokens, ~4-6 min of
+  LLM time plus the keyword engine build; 10's `run()` now also fetches page 2 of each query from
+  page_cache (0 LLM calls). Locally (Groq qwen3.8-27b, memo off, 1 sample) E2's pages 1 + 2 cost
+  5,221 tokens in 2 calls, the week-of-lunches meal plan 3,951 in 2. The device top-up adds no
+  LLM, embedding or Vector Search call; a meal ask now sent `RECIPE_MEALS_PROMPT` (G1, G5, or a
+  phrasing newly routed from the general prompt) is a new memo key: a fresh translate call on
+  the App, and a fresh rerank call when its window changed.
 - **The App with the memo (2026-10-27):** a repeated search (any spacing or letter case)
   replays from the memo with 0 LLM calls (if Vector Search returns the same rows: "Determinism
   check (12)"), and the product page's recommendations are cached per

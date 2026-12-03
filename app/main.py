@@ -15,7 +15,9 @@ from fastapi.params import Param
 from pydantic import BaseModel, Field
 
 import app.config as cfg
-from app import device_role, exclusions, llm_memo, page_cache, query_guard, tracking
+from app import device_catalog, device_role, exclusions, llm_memo, meal_plan, page_cache
+from app import query_guard
+from app import tracking
 from app import product_type as ptype
 from app import attributes as attrs
 # Knobs imported by value are fixed at import. The ones the type-aware ordering reads
@@ -56,6 +58,12 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# httpx logs every request at INFO with its full URL: on the App that is the workspace host
+# (https://adb-<id>.<n>.azuredatabricks.net/ai-gateway/...) once per LLM call, embedding and
+# retry, into logs/api.log and the App log (safety.md). Warnings and errors still show. Set
+# here, after uvicorn's --log-config: this module is imported after it, on every launcher
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -101,7 +109,9 @@ def _check_databricks_dependencies() -> dict:
             probe()
             checks[name] = {"ok": True}
         except Exception as e:  # noqa: BLE001 -- reported in the log and /healthz
-            checks[name] = {"ok": False, "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+            # "<Type>: <detail>" as before, without a provider's message (its account id,
+            # workspace host or principal: /healthz is served to anyone; safety.md)
+            checks[name] = {"ok": False, "detail": query_guard.error_label(e)}
     return checks
 
 
@@ -138,9 +148,13 @@ def effective_config() -> dict:
         "max_intents": cfg.MAX_INTENTS,
         "type_aware_ranking": cfg.TYPE_AWARE_RANKING,
         "outfit_bundles": cfg.OUTFIT_BUNDLES_ENABLED,
+        # 2026-12-01: a recipe ask naming no single dish gets a meal plan (meal_plan.py)
+        "meal_plans": cfg.MEAL_PLANS_ENABLED,
         "rejects_after_tail": cfg.REJECTS_AFTER_TAIL,
         "device_role_ranking": cfg.DEVICE_ROLE_RANKING,
         "variant_collapse": cfg.VARIANT_COLLAPSE,
+        "keyword_dedup": cfg.KEYWORD_DEDUP,
+        "keyword_family_cap": cfg.KEYWORD_FAMILY_CAP,
         "weak_match_min_strong": cfg.WEAK_MATCH_MIN_STRONG,
         "rerank_enabled": cfg.RERANK_ENABLED,
         "rerank_input_k": cfg.RERANK_INPUT_K,
@@ -174,7 +188,17 @@ async def lifespan(app: FastAPI):
         TRANSLATOR_MODE,
     )
     tracking.enable_autolog()   # no-op unless MLFLOW_ENABLED and mlflow installed
-    load_index()
+    try:
+        load_index()
+    except Exception as e:  # noqa: BLE001 -- re-raised below, without its message
+        # On databricks the catalog comes through the Files API / Spark: a refused grant's
+        # message names the user, the workspace host and the principal, and Starlette logs
+        # a failed start-up's traceback (it ends with that message) to uvicorn.error ->
+        # logs/api.log and the App log. So: a summary and where, then a bare RuntimeError
+        # (from None: no chained traceback). Start-up still fails, as before
+        logger.error("Catalog load failed (%s) at %s", query_guard.error_label(e),
+                     query_guard.error_where(e))
+        raise RuntimeError("Catalog load failed: see the 'Catalog load failed' line") from None
     global _keyword_engine, _startup_checks, _effective_config
     checks: dict = {}
     if cfg.SEARCH_BACKEND == "databricks":
@@ -194,10 +218,32 @@ async def lifespan(app: FastAPI):
     _effective_config = effective_config()
     logger.info("Effective config: %s",
                 " ".join(f"{k}={v}" for k, v in _effective_config.items()))
+    if cfg.TYPE_AWARE_RANKING and cfg.DEVICE_ROLE_RANKING:
+        # The device top-up's per-family indexes (app/device_catalog.py), built here so no
+        # shopper's first device ask pays ~0.1-0.7 s for one (laptop; the App's 2 vCPU is
+        # unmeasured). Counts and seconds only; never a failed boot: a failure here leaves
+        # the lazy build on first use
+        t0 = time.perf_counter()
+        try:
+            families, core = device_catalog.warm(get_dataframe())
+            logger.info("Device top-up: %d families indexed in %.1fs (%d core rows).",
+                        families, time.perf_counter() - t0, core)
+        except Exception as e:  # noqa: BLE001 -- boot must not fail on a warm-up
+            logger.warning("Device top-up warm-up failed (%s); building on first use.",
+                           type(e).__name__)
     # Indexed on the same catalog so both search paths cover the same items
     t0 = time.perf_counter()
     _keyword_engine = KeywordSearchEngine()
     _keyword_engine.index(get_dataframe())
+    # Counts and seconds only (safety.md): how long the product groups took on this machine
+    # (the App's 2 vCPU is unmeasured) and how many cards they leave
+    # getattr: tests swap in a stub engine with index() only (test_llm_memo); the real
+    # KeywordSearchEngine always has group_counts and index_timings
+    counts = getattr(_keyword_engine, "group_counts", dict)()
+    if counts:
+        timings = getattr(_keyword_engine, "index_timings", None) or {}
+        logger.info("Keyword product groups built in %.1fs: %s", timings.get("groups_s", 0.0),
+                    " ".join(f"{k}={v}" for k, v in counts.items()))
     logger.info("Keyword engine indexed in %.0fs; service ready.", time.perf_counter() - t0)
     yield
 
@@ -264,12 +310,20 @@ def stats():
             if hasattr(backend, "rotator"):
                 out["gemini_keys"] = backend.rotator.stats()
         except Exception as e:
-            out["gemini_keys"] = {"error": repr(e)}
+            # Not repr(e): a google error's text names the consumer project (safety.md)
+            out["gemini_keys"] = {"error": query_guard.error_label(e)}
     return out
 
 
+# The unjudged tail's pipeline notes (ui_common.friendly_reason hides the first from
+# shoppers; evals and tests match on it, so it is unchanged)
+_TAIL_REASON = "(beyond reranked pool — embedding-similarity order)"
+_CATALOG_TAIL_REASON = "(beyond reranked pool — catalog match order)"
+
+
 def _assemble_full(ranked_pool, candidates):
-    """Reranked pool first, then remaining candidates as an embedding-order tail."""
+    """Reranked pool first, then remaining candidates as an embedding-order tail (a row
+    with no embedding score -- the device top-up's -- in the catalog's order)."""
     pool_titles = {title_key(p.get("Product_title")) for p in ranked_pool}
     tail = []
     for c in candidates:
@@ -279,7 +333,9 @@ def _assemble_full(ranked_pool, candidates):
         c.setdefault("rerank_score", None)
         c.setdefault("bayesian_rating", None)
         c.setdefault("final_score", None)
-        c["reason"] = "(beyond reranked pool — embedding-similarity order)"
+        # A row the device top-up read from the catalog has no embedding score: its place
+        # is the catalog's lexical order (_device_top_up), and the note says so
+        c["reason"] = _TAIL_REASON if _is_score(c.get("score")) else _CATALOG_TAIL_REASON
         tail.append(c)
     return list(ranked_pool) + tail
 
@@ -742,58 +798,135 @@ def _core_rows(candidates, family: str) -> int:
 # travelling, but I don't want a flagship-priced phone" retrieved camera batteries and
 # tripods for three intents that all named the smartphone, the gate below read a minority
 # pool, no phone reached the reranker -- and its reply was unusable. When MOST INTENTS name
-# the device (the translator read a device ask, so a lexical collision such as "dishwasher
-# tablets" -- whose intents name detergent -- never counts) the drift is not evidence
-# against the ask: with fewer than this many core rows the pool gets one more retrieval of
-# the device itself (_device_top_up), and with at least this many the gate acts on the
-# drifted head too.
+# the device and at least half the raw head is Electronics the catalog files under a
+# category (_drifted_device_pool), the drift is not evidence against the ask: the pool
+# gets the device's own rows (_device_top_up), and with at least this many core rows the
+# gate acts on the drifted head too. A lexical collision's intents may read as device asks
+# ("dishwasher detergent tablets" names a tablet); the department test is what refuses it.
+# _device_top_up also serves a NORMAL device pool (the family leads the raw head) holding
+# fewer than _DEVICE_FILL_WINDOWS x RERANK_INPUT_K core rows, more narrowly: see its
+# docstring.
 _DRIFT_MIN_CORE = 3
+# How deep a device ask's pool is filled with the device's own catalog rows, in rerank
+# windows: 2 x RERANK_INPUT_K = 30 core rows -- the window, and as many again for the
+# unjudged band behind it, where the device leads (_flat_display's not-core key). Pages 1
+# and 2 at 12 cards are 24 rows: up to 6 core rows the reranker rejects (REJECTS_AFTER_TAIL
+# shows those after the tail) still leave 24 core rows ahead of everything else. Until
+# 2026-12-01 a pool holding RERANK_INPUT_K core rows was never filled: E2 (gte-small,
+# qwen3.8-27b, a local live run) showed 12 phones on page 1, then after its 15th phone a
+# tablet, a document camera, an IP camera and digital cameras on page 2 -- the review's
+# symptom one page later -- with 61 core phones in the catalog. A pool already holding a
+# window of core rows keeps its window (_flat_window): the rows read in only extend the
+# unjudged band. The normal path's must_match can stop short of 30 (E2, 0 LLM, three
+# intent sets: 25-30 core rows). The target counts ROWS before VARIANT_COLLAPSE (a Fashion
+# watch's colour variants read in merge into one card; 48 of the catalog's 1,387 core
+# Fashion watches share a style, 2026-12-01 review) and scales with RERANK_INPUT_K: at 30
+# it is 60, and pools of 30-59 core rows -- pages 1-2 already judged -- read up to 30 more
+# unjudged ones (owner question: tie it to the pages it covers instead).
+_DEVICE_FILL_WINDOWS = 2
 
 
 def _intents_name_device(intents, family: str) -> bool:
-    """A strict majority of the translator's intents ask for the device itself."""
+    """A strict majority of the translator's intents ask for the device itself, read as
+    LISTINGS (device_role.names_device_intent, 2026-12-01): the QE prompt writes "short
+    product listings" with "the setting as specs", and the strict reader took
+    "smartphone 48MP camera" for a camera ask, "smartphone, long battery life" for a
+    battery and "Google Pixel 7a" for nothing -- so E2's drift path could not open."""
     terms = [t for t in dict.fromkeys(intents or []) if isinstance(t, str)]
-    named = sum(1 for t in terms if device_role.names_device(t, family))
+    named = sum(1 for t in terms if device_role.names_device_intent(t, family))
     return bool(terms) and 2 * named > len(terms)
 
 
 def _drifted_device_pool(candidates, family: str, intents) -> bool:
     """A device ask whose pool DRIFTED rather than collided: the family does not lead the
-    raw head, but at least half of that head is Electronics -- the device's own department
-    -- and most intents name the device. A lexical collision fails the department test
-    even where its intents carry the word: "dishwasher tablets" (its intents read as
-    tablet asks too) retrieves detergent, never an Electronics head."""
+    raw head, but at least half of that head is Electronics the catalog knows -- a device
+    or an add-on catalog_taxonomy files under a category, the look-alikes a drift lands on
+    (camera batteries, tripods, digital cameras) -- and most intents name the device. A
+    lexical collision fails the department test even where its intents carry the word:
+    "dishwasher tablets" (its intents read as tablet asks too) retrieves detergent, or on
+    gte-small a head of kitchen odds filed under Electronics with no category (an LG
+    dishwasher control panel, silicone lids, a mug: 9 Electronics rows of 15, 6 of them
+    categorized -- 2026-12-01; counting every Electronics row, the 2026-11-19 top-up and
+    then the gate acted on it and seated tablet computers)."""
     head = list(candidates[: cfg.RERANK_INPUT_K])
     electronics = sum(1 for c in head
-                      if str(c.get("bsns_vrtcl_name") or "").strip().casefold() == "electronics")
+                      if str(c.get("bsns_vrtcl_name") or "").strip().casefold() == "electronics"
+                      and str(c.get("item_category") or "unknown") != "unknown")
     return (bool(head) and 2 * electronics >= len(head)
             and _intents_name_device(intents, family))
 
 
-def _device_top_up(query: str, candidates, intents,
-                   enabled: Optional[bool] = None) -> list:
-    """The pool plus the device's own rows when a device ask's retrieval drifted: the
-    knob is on, the query asks for the device itself, the family does not lead the raw
-    head, most intents name the device and the pool holds fewer than _DRIFT_MIN_CORE core
-    rows. One more search_products call (device_role.FAMILY_QUERY: generic words, never
-    the shopper's); its new rows join the pool in RAW score order (the gates read that
-    order). Otherwise the pool unchanged, no call. Logs counts only (safety.md)."""
+def _device_top_up(query: str, candidates, intents, enabled: Optional[bool] = None,
+                   excluded=frozenset()) -> tuple:
+    """(pool, rows added): the pool plus the device's own rows from the CATALOG when a
+    device ask's pool holds too few of them (2026-12-01, the 2026-11-26 review: E2 still
+    showed digital cameras -- the catalog holds ~60 phones against ~3,300 core cameras,
+    and the 2026-11-19 top-up, one more retrieval of the words "smartphone", returned 3
+    core phones of 30 on gte-small). It acts when the knob is on, the query asks for the
+    device itself and the pool holds fewer than _DEVICE_FILL_WINDOWS x RERANK_INPUT_K (30)
+    core rows -- fewer than RERANK_INPUT_K until the 2026-12-01 page-2 fix: a local live E2
+    pool held at least 15 phones, so nothing was read and page 2 drifted to cameras after
+    the 15th phone --, on one of two paths (the gate's, _device_gate):
+    - DRIFTED: the family does not lead the raw head, but the head drifted
+      (_drifted_device_pool: categorized Electronics, most intents name the device; a
+      lexical collision such as "dishwasher tablets" fails it). The retrieval holds next
+      to no device, so the family's best lexical matches to the intents and the query
+      come in, whatever words they share -- E2's case.
+    - NORMAL: the family leads the raw head and retrieval found at least one core row (a
+      pool with none keeps the gate's no_core_rows drop). Only rows whose TITLE carries
+      one of the shopper's own words beyond the device noun come in
+      (device_role.beyond_family_noun: "seniors", "unlocked", "128gb", "camera"), never
+      on the translator's words alone: reading every core phone into "kids phone", "toy
+      phone" or "big button phone for elderly" seated 15 generic smartphones over the kids'
+      and senior phones retrieval had found (the 2026-12-01 review, real catalog), and
+      "iphone" / "ipad" / "kindle" / "iphone 12 pro max" read nothing (no word but the
+      device and its model line). A word the shopper negated is none of them.
+    The rows come straight from the loaded frame (app/device_catalog.py: ranked lexically
+    against the intents and the query, no embedding or Vector Search call, the same rows
+    on both backends) until the pool holds _DEVICE_FILL_WINDOWS x RERANK_INPUT_K core rows
+    or the family runs out, skipping titles the pool has, rows the shopper excluded
+    (exclusions.py) and, on both paths, rows whose title carries a word the shopper
+    negated (device_role.negated_words: "android phone but not samsung" read two Samsung
+    phones onto page 2 by the word "samsung", 2026-12-01 review; no reranker judges them).
+    They go AFTER the pool with score None (no cosine was computed for them). A pool with
+    fewer than RERANK_INPUT_K core rows has the window's core tier seat them; a pool that
+    already held RERANK_INPUT_K keeps the window its own rows give, and the rows read in
+    follow it, so they lead only the unjudged band (_flat_window, `retrieved`). The gate
+    (_device_gate, `head`) reads the head share and the drift test on the pool retrieval
+    gave (_ranked_pool keeps it), so a row read here never decides whose head it is; its
+    core-row counts (>= 1, and _DRIFT_MIN_CORE on the drifted path) read the pool WITH
+    these rows, so on the DRIFTED path they can open the gate (the normal path reads
+    nothing without a retrieved core row, so there they decide nothing), and a dropped
+    ask removes them again. The type / fit / guest asks read the retrieved pool only.
+    Otherwise the pool unchanged, nothing read."""
     if not (cfg.DEVICE_ROLE_RANKING if enabled is None else enabled):
-        return candidates
+        return candidates, 0
     ask = device_role.requested_device(query)
-    if ask is None or ask.accessory_asked or _head_share(candidates, ask.family) >= 0.5:
-        return candidates
-    if (not _drifted_device_pool(candidates, ask.family, intents)
-            or _core_rows(candidates, ask.family) >= _DRIFT_MIN_CORE):
-        return candidates
-    seen = {title_key(c.get("Product_title")) for c in candidates}
-    added = [r for r in search_products([device_role.FAMILY_QUERY[ask.family]],
-                                        top_k=RETRIEVAL_TOP_K)
-             if title_key(r.get("Product_title")) not in seen]
+    if ask is None or ask.accessory_asked:
+        return candidates, 0
+    have = _core_rows(candidates, ask.family)
+    target = _DEVICE_FILL_WINDOWS * cfg.RERANK_INPUT_K
+    if have >= target:
+        return candidates, 0
+    if _head_share(candidates, ask.family) >= 0.5:
+        if not have:
+            return candidates, 0
+        must_match = device_role.beyond_family_noun(query, ask.family)
+        if not must_match:
+            return candidates, 0
+    elif _drifted_device_pool(candidates, ask.family, intents):
+        must_match = None
+    else:
+        return candidates, 0
+    added = device_catalog.core_rows(
+        ask.family, intents, query, limit=target - have,
+        skip_keys={title_key(c.get("Product_title")) for c in candidates},
+        keep=(lambda r: not exclusions.matches(r, excluded)) if excluded else None,
+        must_match=must_match,
+        must_not_match=device_role.negated_words(query, ask.family) or None)
     if not added:
-        return candidates
-    logger.info("Device-role ranking: drifted pool topped up with %d rows.", len(added))
-    return sorted(list(candidates) + added, key=lambda c: c.get("score") or 0.0, reverse=True)
+        return candidates, 0
+    return list(candidates) + added, len(added)
 
 
 def _effective_device(query: str, candidates, enabled: Optional[bool] = None,
@@ -810,23 +943,58 @@ def _effective_device(query: str, candidates, enabled: Optional[bool] = None,
     is left out of the share (2026-10-27 review): "iphone" with device-only intents
     ("apple iphone unlocked") retrieved 7 iPads, iPods and MacBooks among its 15 head
     rows, so only 7 of 15 named a phone, while a lexical collision's head is food, caps
-    or clothing, never devices, so it still fails."""
+    or clothing, never devices, so it still fails. Logs nothing: _ranked_pool logs the
+    decision (_log_device_decision)."""
+    return _device_gate(query, candidates, enabled, intents)[0]
+
+
+def _device_gate(query: str, candidates, enabled: Optional[bool] = None,
+                 intents=None, head=None) -> tuple:
+    """(ask or None, verdict): _effective_device's decision and why. verdict is None when
+    no device ask reached the gate (the knob is off, no ask, an accessory ask), else
+    'normal' / 'drifted' (acted: the family leads the raw head / a drifted head) or
+    'minority_pool' / 'no_core_rows' (dropped). `head`: the pool retrieval gave, when
+    `candidates` is that pool plus the catalog top-up (_ranked_pool): the head shares and
+    the drift test read it, the core-row counts read `candidates` -- a short pool's
+    top-up rows never decide whose head it is (2026-12-01 review)."""
     if not (cfg.DEVICE_ROLE_RANKING if enabled is None else enabled):
-        return None
+        return None, None
     ask = device_role.requested_device(query)
     if ask is None or ask.accessory_asked:
-        return None
-    if _head_share(candidates, ask.family) < 0.5:
-        if not (_drifted_device_pool(candidates, ask.family, intents)
+        return None, None
+    head = candidates if head is None else head
+    path = "normal"
+    if _head_share(head, ask.family) < 0.5:
+        if not (_drifted_device_pool(head, ask.family, intents)
                 and _core_rows(candidates, ask.family) >= _DRIFT_MIN_CORE):
-            # Flags only: the family comes from the query text (safety.md)
-            logger.info("Device-role ranking: device ask dropped (minority_pool).")
-            return None
-        logger.info("Device-role ranking: device ask kept on a drifted head (drifted_pool).")
+            return None, "minority_pool"
+        path = "drifted"
     if not any(device_role.is_core(c, ask.family) for c in candidates):
-        logger.info("Device-role ranking: device ask dropped (no_core_rows).")
-        return None
-    return ask
+        return None, "no_core_rows"
+    return ask, path
+
+
+def _log_device_decision(query: str, verdict: Optional[str], retrieved, window,
+                         read_in: int) -> None:
+    """ONE line per device ask that reached the gate, counts and fixed flags only -- never
+    the family (it comes from the query text) or any text (safety.md). core_pool = core
+    rows in `retrieved` (the pool retrieval gave), core_window = core rows among the
+    RERANK_INPUT_K the reranker sees (`window`: the pool in window order). read_in = rows
+    the catalog top-up read in (all core): on an acted line `topped_up`, kept; on a dropped
+    line `read_in`, removed again with the ask (_ranked_pool), so a dropped ask whose
+    top-up fired is told apart from one where it never did."""
+    if verdict is None:
+        return
+    family = device_role.requested_device(query).family
+    core_pool = _core_rows(retrieved, family)
+    if verdict in ("normal", "drifted"):
+        core_window = _core_rows(window[: cfg.RERANK_INPUT_K], family)
+        logger.info("Device-role ranking: device ask acted (path=%s, core_pool=%d, "
+                    "topped_up=%d, core_window=%d).", verdict, core_pool, read_in,
+                    core_window)
+    else:
+        logger.info("Device-role ranking: device ask dropped (%s, core_pool=%d, read_in=%d).",
+                    verdict, core_pool, read_in)
 
 
 def _device_tier(item: dict, device: Optional[device_role.DeviceAsk]) -> int:
@@ -1008,7 +1176,8 @@ def _seat_intents(items, intents, seats: int):
 
 
 def _flat_window(candidates, requested, intents, interleave: bool, ask: Optional[_Ask] = None,
-                 device: Optional[device_role.DeviceAsk] = None):
+                 device: Optional[device_role.DeviceAsk] = None,
+                 retrieved: Optional[int] = None):
     """Pre-rerank order. With a type request: the requested type, then untyped Fashion
     rows ('unknown', mostly shoes named only by model), then everything else, each tier
     round-robining the intents that do not name another type, then the ones that do
@@ -1022,13 +1191,28 @@ def _flat_window(candidates, requested, intents, interleave: bool, ask: Optional
     seated 14 sleeves and backpacks and 1 laptop when the sleeve intent's cosine won. A
     gift ask then keeps _GIFT_RESERVE seats for its add-on intents (_gift_reserve). Either
     way, with no gender stated, women's and men's items alternate. The reranker sees only
-    the first RERANK_INPUT_K, so this decides what it can score."""
+    the first RERANK_INPUT_K, so this decides what it can score. `retrieved`: how many of
+    `candidates` retrieval gave (the rest a device top-up read from the catalog after
+    them): only those make the raw head (None: all of them). When those already hold
+    RERANK_INPUT_K core rows of the `device` (a page-2 fill, _device_top_up), the order is
+    theirs alone -- the window they give with no top-up, row for row -- and the rows read
+    in follow it in the catalog's lexical order: in the seat, partition and interleave steps
+    a row read in could take a window seat (an intent retrieval left no row of, a better
+    fit part, a gender slot), and the reranker already has a window of the device."""
+    if (device is not None and retrieved is not None and retrieved < len(candidates)
+            and _core_rows(candidates[:retrieved], device.family) >= cfg.RERANK_INPUT_K):
+        return (_flat_window(candidates[:retrieved], requested, intents, interleave, ask=ask,
+                             device=device)
+                + list(candidates[retrieved:]))
     if not requested:
         out = _seat_intents(candidates, intents, _UNTYPED_INTENT_SEATS)
         out = _partitioned(out, ask, interleave, device=device)
     else:
-        # `candidates` arrive in raw score order (search_products), so this is the raw head
-        head = {id(item) for item in candidates[: cfg.RERANK_INPUT_K]}
+        # `candidates` arrive in raw score order (search_products), so this is the raw head;
+        # a device top-up's catalog rows come after the retrieved rows and never count (in
+        # a pool shorter than RERANK_INPUT_K they would: 15 core watches are untyped Fashion)
+        n_raw = cfg.RERANK_INPUT_K if retrieved is None else min(cfg.RERANK_INPUT_K, retrieved)
+        head = {id(item) for item in candidates[:n_raw]}
         off = _off_type_intents(intents, requested)
         tiers = {}
         for item in candidates:
@@ -1596,6 +1780,17 @@ def _query_default(value):
     return value.default if isinstance(value, Param) else value
 
 
+def _internal_error(what: str, e: Exception) -> HTTPException:
+    """The 500 for an unexpected failure in `what` (2026-12-01). The log line says what
+    failed, the type, a redacted summary and where it was raised; the client gets the
+    summary. Not logger.exception() nor str(e): a traceback ends with str(e), and a
+    provider's message names account ids, workspace hosts and principals; never the query
+    text either (safety.md, shared App logs)."""
+    label = query_guard.error_label(e)
+    logger.error("%s failed (%s) at %s", what, label, query_guard.error_where(e))
+    return HTTPException(status_code=500, detail=label)
+
+
 def _csv_values(text) -> list:
     """'Fashion, electronics,fashion' -> ['Fashion', 'electronics'] (stripped, first
     spelling kept, de-duplicated case-insensitively)."""
@@ -2042,6 +2237,8 @@ def _ranked_pool(query, llm_query, translator_mode, rerank, sponsored, pool_k, t
         # The device ask the display order used (device_role.DeviceAsk): the sorts, the
         # match quality and the ad gate keep to it
         "device": None,
+        # A recipe bundle's meal plan (meal_plan.build over the slots), else None
+        "meal_plan": None,
     }
 
     gender_stated = _gender_stated(query, constraints, typed)
@@ -2093,21 +2290,29 @@ def _ranked_pool(query, llm_query, translator_mode, rerank, sponsored, pool_k, t
             # Every slot gets reranked options inside RERANK_INPUT_K
             candidates = _round_robin_by_intent(candidates, intents)
         else:
-            # A device ask whose retrieval drifted to look-alikes (a phone ask's pool of
-            # camera batteries) gets the device's own rows first, then the gates below
-            candidates = _device_top_up(llm_query, candidates, intents, enabled=device_roles)
+            # A device ask whose pool holds too few of the device (a phone ask's pool of
+            # cameras and camera batteries; fewer than two windows of it, for page 2) gets
+            # the device's own rows from the catalog, after the pool retrieval gave
+            # (`retrieved`), which every gate below reads
+            retrieved = candidates
+            candidates, read_in = _device_top_up(llm_query, retrieved, intents,
+                                                 enabled=device_roles, excluded=excluded)
             # Measured on the RAW score order, before the window reorders it. The
             # sanitised query: the shopper's ask is the text before any instruction
             # marker (identical for an ordinary query; '' when guarded names none)
-            requested = _effective_request(llm_query, candidates)
-            ask = _effective_ask(llm_query, candidates)
-            device = _effective_device(llm_query, candidates, enabled=device_roles,
-                                       intents=intents)
+            requested = _effective_request(llm_query, retrieved)
+            ask = _effective_ask(llm_query, retrieved)
+            device, device_verdict = _device_gate(llm_query, candidates, enabled=device_roles,
+                                                  intents=intents, head=retrieved)
+            if device is None:
+                # A dropped ask keeps the pool retrieval gave: the rows were only for it
+                candidates = retrieved
             guest = _guest_constraint(llm_query) if ask is not None else None
             candidates = _flat_window(
                 candidates, requested, intents, interleave=not gender_stated, ask=ask,
-                device=device,
+                device=device, retrieved=len(retrieved),
             )
+            _log_device_decision(llm_query, device_verdict, retrieved, candidates, read_in)
             if requested:
                 rerank_constraints = rerank_constraints + [_type_constraint(requested)]
             if guest:
@@ -2147,12 +2352,20 @@ def _ranked_pool(query, llm_query, translator_mode, rerank, sponsored, pool_k, t
 
     full = _assemble_full(ranked_pool, candidates)
 
+    plan = None
     if bundle_type:
         # One card per component (ingredient / garment slot / device) + options
         if typed:
             full = _typed_bundle_slots(full, bundle_type, intents, max_options=3)
         else:
             full = _recipe_slots_with_alternatives(full, max_options=3)
+        meals = understanding.get("meals") if bundle_type == "recipe" else None
+        if meals:
+            # A meal plan (2026-12-01): the slots of the ingredients two or more meals use
+            # first, then each meal's own, rejected slots last within each group; the
+            # page then serves the plan whole (search())
+            plan = meal_plan.build(meals, full)
+            full = meal_plan.order(full, plan, rejected=_slot_rejected)
         if sponsored:
             # Nested-aware: _boost_sponsored can't see slot `alternatives`
             with timings.stage("sponsored"):
@@ -2168,7 +2381,7 @@ def _ranked_pool(query, llm_query, translator_mode, rerank, sponsored, pool_k, t
                 full = _boost_sponsored(full, sponsored_map(), requested, device)
 
     return {**entry, "full": full, "rerank_succeeded": rerank_actually_ran, "no_match": False,
-            "requested": requested, "device": device}
+            "requested": requested, "device": device, "meal_plan": plan}
 
 
 @app.get("/search")
@@ -2362,14 +2575,18 @@ def search(
     # so pools ranked on one text's vectors are never served for the other. The knob,
     # not search_text_mode(): the key is made before a first search loads the index.
     # It sits after the LLM identity, before the guard (the tests pin the key's tail).
+    # MEAL_PLANS_ENABLED (2026-12-01) picks the recipe prompt and the routing of meal
+    # asks: index 5, after the translator mode, so every position the tests pin from the
+    # tail stays put.
     rejects_after_tail = cfg.REJECTS_AFTER_TAIL
     device_roles = cfg.DEVICE_ROLE_RANKING
     compact_text = bool(getattr(cfg, "SEARCH_TEXT_COMPACT", False))
+    meal_plans = bool(getattr(cfg, "MEAL_PLANS_ENABLED", False))
     cache_key = page_cache.make_key(
         query,
         (
             pool_k, rerank, recommend, sponsored,
-            translator_mode or TRANSLATOR_MODE, _llm_identity(), compact_text,
+            translator_mode or TRANSLATOR_MODE, meal_plans, _llm_identity(), compact_text,
             cfg.QUERY_GUARD_ENABLED, rejects_after_tail, device_roles, outfit_bundles, typed,
         ),
     )
@@ -2400,6 +2617,8 @@ def search(
         flat = not bundle_type
         if not flat:
             active = {}      # a bundle is one card per component: nothing to filter
+        # A meal plan is one page: its sections (shared, then each meal) never split
+        plan = entry.get("meal_plan") if not flat else None
         common = {
             "user_query": query,
             "interpreted_as": intents,
@@ -2413,6 +2632,9 @@ def search(
             "page_size": page_size,
             "sort": sort if flat else "relevance",
             "filters_applied": active,
+            # null unless a recipe bundle was planned as meals (2026-12-01): {"meals":
+            # [{"name", "ingredients", "missing"}], "shared": [{"term", "meals": [i]}]}
+            "meal_plan": plan,
         }
 
         if entry["no_match"] or not full:
@@ -2480,10 +2702,13 @@ def search(
             unfiltered = len(_collapse_variants(full)) if cfg.VARIANT_COLLAPSE else len(full)
         else:
             facets, view, match_quality, unfiltered = None, full, None, len(full)
-        start = (page - 1) * page_size
-        results = view[start : start + page_size]
+        # A meal plan is served whole on page 1 (total_pages 1, no page 2 to split a
+        # meal across); `page_size` and the cross-sell above stay on the requested size
+        per_page = max(1, len(view)) if plan else page_size
+        start = (page - 1) * per_page
+        results = view[start : start + per_page]
         total_results = len(view)
-        total_pages = max(1, -(-total_results // page_size))
+        total_pages = max(1, -(-total_results // per_page))
 
         payload = {
             **common,
@@ -2509,8 +2734,7 @@ def search(
         return payload
 
     except Exception as e:
-        logger.exception("Search failed")  # never the query text: safety.md, shared App logs
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("Search", e)
 
 
 def _boost_sponsored_keyword_rows(results, smap):
@@ -2535,6 +2759,29 @@ def _boost_sponsored_keyword_rows(results, smap):
     return [it for _, it in boosted] + rest
 
 
+# What _variant_view reads: the keyword engine takes only these columns for the rows a
+# page shows as variants (catalog_index comes with every row)
+_VARIANT_FIELDS = ("Product_title", "color", _COLOR_FAMILY, "img_url")
+
+
+def _keyword_cards(cards, members) -> list:
+    """Keyword cards with their product's other matched rows as `variants` (itself first)
+    and `n_variants`: the shape _collapse_variants gives /search cards, so ui_common draws
+    "+N colours/options" and "Also available in" unchanged. A card alone in its group is
+    returned as is. Copies: the engine's rows are never written to."""
+    extra = [cid for group in members if len(group) > 1 for cid in group[1:]]
+    rows = ({r["catalog_index"]: r for r in _keyword_engine.rows(extra, _VARIANT_FIELDS)}
+            if extra else {})
+    out = []
+    for card, group in zip(cards, members):
+        if len(group) > 1:
+            card = dict(card, variants=[_variant_view(card)] +
+                        [_variant_view(rows[cid]) for cid in group[1:]],
+                        n_variants=len(group))
+        out.append(card)
+    return out
+
+
 @app.get("/keyword_search")
 def keyword_search(
     query: str = Query(..., min_length=1, max_length=300),
@@ -2547,14 +2794,34 @@ def keyword_search(
         raise HTTPException(status_code=503, detail="Keyword engine not ready.")
     # A plain-function caller that omits `page` gets its Query(...) marker (see search())
     page = _query_default(page)
-    results, num_matched, top_relevance, top_coverage = _keyword_engine.search(
-        query, k=top_k, offset=(page - 1) * top_k
-    )
-    # Page 1 only: BM25 top-k membership is the ad's relevance gate (rows have no
-    # rerank score), and page 1 IS the top k -- as on /search, ads lead page 1
+    # ONE read of the sponsored map per request: it reloads when data/sponsored.json
+    # changes, and the rows the dedup path keeps apart as ads must be the rows labelled
+    # below -- two reads straddling a reload could label an organic card that had already
+    # absorbed its sibling rows as variants (safety.md: an ad never merges)
+    smap = sponsored_map() if sponsored else {}
+    if cfg.KEYWORD_DEDUP:
+        # One card per product (KEYWORD_DEDUP): pages and totals count cards, the other
+        # matched rows of a product ride on its card as `variants`; num_matched stays rows.
+        # With sponsored on, every sponsored row is its own card on EVERY page (labelled
+        # on page 1 only, below), so all pages page one card list
+        found = _keyword_engine.search_page(
+            query, k=top_k, offset=(page - 1) * top_k, style_groups=cfg.VARIANT_COLLAPSE,
+            family_cap=max(0, int(cfg.KEYWORD_FAMILY_CAP)), ad_asins=frozenset(smap))
+        results = _keyword_cards(found["results"], found["members"])
+        num_matched, total = found["num_matched"], found["num_cards"]
+        top_relevance, top_coverage = found["top_relevance"], found["top_coverage"]
+    else:
+        # One card per catalog row: the pre-2026-12-01 payload, byte for byte
+        results, num_matched, top_relevance, top_coverage = _keyword_engine.search(
+            query, k=top_k, offset=(page - 1) * top_k
+        )
+        total = num_matched
+    # Page 1 only: membership of page 1 is the ad's relevance gate (rows have no rerank
+    # score) -- the BM25 top k rows, or with KEYWORD_DEDUP the first k CARDS, where
+    # KEYWORD_FAMILY_CAP never moves an ad -- and as on /search, ads lead page 1
     if sponsored and page == 1:
-        results = _boost_sponsored_keyword_rows(results, sponsored_map())
-    total_pages = max(1, -(-num_matched // top_k))
+        results = _boost_sponsored_keyword_rows(results, smap)
+    total_pages = max(1, -(-total // top_k))
     return {
         "user_query": query,
         "results": results,
@@ -2564,7 +2831,7 @@ def keyword_search(
         "top_coverage": round(top_coverage, 4),
         "page": page,
         "page_size": top_k,
-        "total_results": num_matched,
+        "total_results": total,
         "total_pages": total_pages,
         "has_prev": page > 1,
         "has_next": page < total_pages,
@@ -2623,6 +2890,7 @@ def unified_search(
             result["constraints"] = cas_context.get("constraints", [])
             result["is_recipe"] = cas_context.get("is_recipe", False)
             result["bundle_type"] = cas_context.get("bundle_type")
+            result["meal_plan"] = cas_context.get("meal_plan")
             result["errors"] = cas_context.get("errors", [])
             result["no_match"] = cas_context.get("no_match", not result["results"])
             result["message"] = cas_context.get("message", "")
@@ -2633,13 +2901,14 @@ def unified_search(
             result["results"] = _boost_sponsored_keyword_rows(
                 result["results"], sponsored_map()
             )
+        # Every payload carries the field (2026-12-01): null on the keyword path
+        result.setdefault("meal_plan", None)
         return result
     except HTTPException:
         # search() already logged and shaped it; re-wrapping nested "500: <msg>"
         raise
     except Exception as e:
-        logger.exception("Unified search failed")  # never the query text (safety.md)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("Unified search", e)
 
 
 @app.get("/product")
@@ -2757,6 +3026,8 @@ def chat(payload: ChatIn):
             "exclusions": payload.exclusions,
             "results": [],
             "interpreted_as": [],
+            # Every /chat payload carries the field (2026-12-01); a reply shows no products
+            "meal_plan": None,
             "errors": errors,
         }
 
@@ -2795,7 +3066,12 @@ def chat(payload: ChatIn):
                 break
             if len(kept) >= payload.top_k or not page_out.get("has_next"):
                 break
-        results = kept[: payload.top_k]
+        plan = (first_page or {}).get("meal_plan")
+        # A meal plan is served whole (one page): never cut to top_k, and its meals lose
+        # only the ingredients the refine removed
+        results = kept if plan else kept[: payload.top_k]
+        if plan:
+            plan = meal_plan.restrict(plan, results)
         reply = decision["reply"]
         if not results:
             reply = (
@@ -2814,6 +3090,7 @@ def chat(payload: ChatIn):
             "constraints": (first_page or {}).get("constraints", []),
             "is_recipe": (first_page or {}).get("is_recipe", False),
             "bundle_type": (first_page or {}).get("bundle_type"),
+            "meal_plan": plan,
             "no_match": not results,
             "errors": errors + page_errors,
         }
@@ -2839,6 +3116,7 @@ def chat(payload: ChatIn):
         "constraints": payload_out.get("constraints", []),
         "is_recipe": payload_out.get("is_recipe", False),
         "bundle_type": payload_out.get("bundle_type"),
+        "meal_plan": payload_out.get("meal_plan"),
         "no_match": payload_out.get("no_match", False),
         "errors": errors + list(payload_out.get("errors", [])),
     }

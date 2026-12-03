@@ -6,14 +6,18 @@ import requests
 import streamlit as st
 
 from ui_common import (
+    MEAL_PLAN_UI,
     apply_scroll,
     bundle_ui,
     escape_md,
     heading_html,
     inject_css,
     masthead,
+    meal_plan_blurb,
+    meal_plan_view,
     ns,
     render_detail_page,
+    render_meal_plan,
     render_product_grid,
     set_surface,
     sget,
@@ -33,7 +37,7 @@ _DEFAULTS = {
     "assistant_results": [],     # the ONE current results panel
     "assistant_query": "",       # the search behind the current panel
     "assistant_exclusions": [],  # active refine-exclusions on that search
-    "assistant_meta": {},        # constraints / intents / bundle / errors
+    "assistant_meta": {},        # constraints / intents / bundle / meal plan / errors
     "query": "",                 # this surface's product-page context
     "view": "search",
     "detail_index": None,
@@ -126,6 +130,7 @@ def _send(message: str):
             "action": action,
             "new_topic": bool(data.get("new_topic")),
             "bundle_type": data.get("bundle_type"),
+            "meal_plan": data.get("meal_plan"),   # null unless a recipe was planned as meals
         })
         sset("query", data.get("search_query", "") or message)
 
@@ -163,10 +168,17 @@ def _render_results_panel():
     meta_now = sget("assistant_meta") or {}
     bundle_type = meta_now.get("bundle_type")
     bui = bundle_ui(bundle_type)
-    # bundles render one card per component with option tabs, as on AI Search
-    st.html(heading_html(f"{bui['heading']} ({n})" if bui else f"Current results ({n})"))
-    if bui:
-        st.caption(bui["blurb"])
+    # A recipe planned as meals (2026-12-01): the AI Search sections, whole (the API
+    # never cuts a plan to the panel's size)
+    plan = meal_plan_view(meta_now.get("meal_plan")) if bundle_type == "recipe" else None
+    if plan:
+        st.html(heading_html(f"{MEAL_PLAN_UI['heading']} ({n})"))
+        st.caption(meal_plan_blurb(plan, results))
+    else:
+        # bundles render one card per component with option tabs, as on AI Search
+        st.html(heading_html(f"{bui['heading']} ({n})" if bui else f"Current results ({n})"))
+        if bui:
+            st.caption(bui["blurb"])
     bits = []
     # The query and exclusions are model-written (or the shopper's own words on a
     # fallback): escaped, so markdown in them renders as plain text
@@ -201,6 +213,9 @@ def _render_results_panel():
             continue
         st.caption(f"⚠️ {err.get('stage')} unavailable (error {code})")
 
+    if plan and render_meal_plan(results, meta_now.get("meal_plan"), key_ns="chatpanel_",
+                                 related=show_recs):
+        return
     render_product_grid(results, key_ns="chatpanel", bundle_type=bundle_type,
                         related=show_recs)
 

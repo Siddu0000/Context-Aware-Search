@@ -311,6 +311,40 @@ ELECTRONICS_TITLES = [
      "(Certified Refurbished)", "tablets", "device"),
     ("Fire 7 Kids Tablet, 7 inch Display, Kid-Proof Case", "tablets", "device"),
     ("Kids Tablet 7 inch with Silicone Cover", "tablets", "device"),
+    # 2026-12-01 (the E2 review: "a smartphone with a great camera and battery life"): real
+    # handsets named by a Galaxy / Xperia model and a model code, a variant word or a year
+    # read as phones -- they read cameras ("Triple Camera"), components ("4GB RAM"), service
+    # ("No Warranty") or nothing -- while an accessory listed like its phones stays the
+    # accessory, and a phone pocket is a case (it was a core phone)
+    ('SAMSUNG Galaxy A50 SM-A505G 128GB, Dual Sim, 6.4" Infinity-U Display, Triple Camera, '
+     "4GB RAM, GSM Unlocked International Model, No Warranty (Black)", "phones", "device"),
+    ("Samsung Galaxy A50 A505F (128GB + 4GB RAM) Dual SIM 4G LTE 6.4 Inch Unlocked GSM "
+     "w/Triple Camera (25MP+8MP+5MP) International Version - Blue (Blue)", "phones", "device"),
+    ("Samsung Galaxy Note 10 Lite (N770F/DS) 128GB 8GB RAM International Version - Aura Black",
+     "phones", "device"),
+    ("Samsung Galaxy J8 (64GB, 4GB RAM) 6.0 Super AMOLED, US + Global 4G LTE Dual SIM GSM Factory "
+     "Unlocked J810Y/DS - International Model (Black)", "phones", "device"),
+    ("Samsung Galaxy J6 Plus (SM-J610G/DS) 4GB / 64GB 6.0-inches LTE Dual SIM Factory Unlocked - "
+     "International Stock No Warranty (Black)", "phones", "device"),
+    ("Sony Xperia Z3 SOL26 32GB 3GB RAM Japanese International Version No Warranty (Black)",
+     "phones", "device"),
+    ("Sony Xperia L C2104 Unlocked Phone--U.S. Warranty (Red)", "phones", "device"),
+    ("Samsung Galaxy J2 Core 2018 Factory Unlocked 4G LTE (USA Latin Caribbean) Android Oreo "
+     "SM-J260M Dual Sim 8MP - 8GB (Black)", "phones", "device"),
+    ("Samsung Galaxy S III 16GB SPH-L710 Marble White - Sprint", "phones", "device"),
+    ("Straight Talk Samsung Galaxy S5. Use Verizon Towers on Straight Talk. (Black)", "phones",
+     "device"),
+    ("Samsung Galaxy S4 i337, White Frost 16GB (AT&T, No Contract)", "phones", "device"),
+    ("Samsung Galaxy S4 Mini SHV-E370K - Factory Unlocked - Asia Version - LTE/4G (White) I9195",
+     "phones", "device"),
+    ("Galaxy J7 2017,J7 Prime,J7 V,j7 Perx,J7 Sky Pro Wallet Case, [Flower Embossed] Premium PU "
+     "Leather Wallet Flip Protective Phone Case Cover with Card Slots", "cases", "accessory"),
+    ("Sony Xperia Z3 Tablet Compact 8 inch tablet ultra-thin Smart Cover Case", "cases",
+     "accessory"),
+    ("BUILT Neoprene Smartphone Pocket, Scatter Dot", "cases", "accessory"),
+    # ... and a tablet's "No Warranty" line is no protection plan either
+    ("Samsung Galaxy Tab A 8.0 2017 (SM-T385) 8.0-inches 2GB/16GB LTE Factory Unlocked Tablet PC "
+     "- International Stock No Warranty (Gold)", "tablets", "device"),
 ]
 # The 2026-10-27 held-out read's error classes, PINNED as read today (the right answer
 # in the comment): a rule fix moves them on purpose, with this table.
@@ -342,6 +376,11 @@ ELECTRONICS_KNOWN_MISREADS = [
     ("MOSISO Polishing Cloth, 2PCS Soft Microfiber Cloth Electronic Screen Cleaning Cloths "
      "Compatible with iPhone,Compatible with MacBook,Compatible with iPad,Tablets,Laptop "
      "Notebook Computer,Camera Lens", "watch_accessories"),
+    # 2026-12-01: a "w/" glued to its word is no cut, so a handset that lists its camera
+    # after one reads the camera (phones). Treating "w/x" as the connector moved 220 rows
+    # of every kind (Grocery included), so it waits for its own review
+    ("Samsung Galaxy A50 A505G 64GB Duos GSM Unlocked Phone w/Triple 25MP Camera - Black",
+     "cameras"),
 ]
 GROCERY_TITLES = [
     ("Sugar Free Creamy Chocolate Coffee-Mate Coffee Creamer 10.2 OZ", "coffee"),

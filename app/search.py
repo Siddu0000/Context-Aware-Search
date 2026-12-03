@@ -602,10 +602,7 @@ def search_products(
             # grocery mode: cap per intent so one ingredient can't crowd the rest out
             if per_intent_quota is not None and kept >= per_intent_quota:
                 break
-            item = _df.iloc[int(idx)].to_dict()
-            item["score"] = float(score)
-            item["catalog_index"] = int(idx)
-            item["source_intent"] = term
+            item = _hit_row(idx, score, term)
             if keep is not None and not keep(item, term):
                 continue
             rows.append(item)
@@ -618,6 +615,30 @@ def search_products(
     # the best-scoring casing of a title wins, keeping the seller's display text
     final = final[~final["Product_title"].map(title_key).duplicated()]
     return final.replace({np.nan: None}).to_dict(orient="records")
+
+
+def _hit_row(idx, score, term) -> dict:
+    """One catalog row as a search hit: every column plus score (None for a row no
+    embedding placed), catalog_index (its position) and the intent that found it."""
+    item = _df.iloc[int(idx)].to_dict()
+    item["score"] = None if score is None else float(score)
+    item["catalog_index"] = int(idx)
+    item["source_intent"] = term
+    return item
+
+
+def catalog_rows(hits: List[Tuple[int, Optional[float], str]]) -> List[dict]:
+    """Rows picked by catalog POSITION, [(position, score, source_intent)], in exactly the
+    shape search_products returns on the loaded backend (every column, NaN -> None,
+    catalog_index, score, source_intent), in the order given, no dedup: for a caller that
+    selects rows by something other than an embedding (main.py's device top-up passes
+    score None: no cosine was computed for them)."""
+    if not _ready():
+        load_index()
+    if not hits:
+        return []
+    rows = [_hit_row(idx, score, term) for idx, score, term in hits]
+    return pd.DataFrame(rows).replace({np.nan: None}).to_dict(orient="records")
 
 
 def _raw_hits(search_terms: List[str], top_k: int) -> List[List[Tuple[int, float]]]:

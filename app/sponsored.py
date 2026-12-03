@@ -5,6 +5,7 @@ import logging
 from typing import Dict, Optional
 
 import app.config as cfg
+from app import query_guard
 
 logger = logging.getLogger(__name__)
 
@@ -34,5 +35,6 @@ def sponsored_map() -> Dict[str, dict]:
             _map, _mtime = built, m
         return _map or {}
     except Exception as e:
-        logger.warning("Could not load sponsored config (%s).", repr(e))
+        # A local file's own error, redacted like every logged exception (safety.md)
+        logger.warning("Could not load sponsored config (%s).", query_guard.error_label(e))
         return {}

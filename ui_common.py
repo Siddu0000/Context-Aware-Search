@@ -73,6 +73,25 @@ def bundle_ui(bundle_type):
     return BUNDLE_UI.get(bundle_type or "")
 
 
+# A recipe bundle the API planned as meals (`meal_plan`, 2026-12-01): the same one card per
+# ingredient, grouped as a shared section and one section per meal. Fixed copy only; the
+# meal names and ingredients are model text, escaped wherever they are drawn
+MEAL_PLAN_UI = {
+    "heading": "🍽️ Meal plan",
+    "blurb": ("{n} meals from one shopping list. Ingredients two or more meals use are "
+              "listed once, under “Shared across your meals”: buy them once."),
+    # the plan shares nothing on the page: no "Shared across your meals" section to name
+    "blurb_plain": "{n} meals from one shopping list.",
+    "shared_heading": "Shared across your meals (buy once)",
+    "used_in": "Used in: ",
+    "also_uses": "Also uses, from the shared list: ",
+    "all_shared": "Everything for this meal is in the shared list.",
+    "missing": "Not found in this store: ",
+    "more_heading": "Also on your list",
+    "n_meals": "{n} meals",
+}
+
+
 # ---- display maps (UI constants, one place) -------------------------------------------
 # The API's facets carry their own labels; these cover the product page (whose row has
 # only the keys) and an API that sends a bare key. Internal values (other-apparel,
@@ -287,6 +306,19 @@ header[data-testid="stHeader"] [data-testid="stExpandSidebarButton"] *{color:var
 .cas-results-head .q{color:var(--cas-query);font-weight:700}
 .cas-results-head .sub{color:var(--cas-text-2)}
 .cas-h2{font-size:21px;line-height:27px;font-weight:700;color:var(--cas-text);margin:0}
+/* a meal plan's section headings (its own class: .cas-h3 is the product page's); model
+   text, so a long unbroken word wraps instead of widening a phone page */
+.cas-meal-h{font-size:17px;line-height:23px;font-weight:700;color:var(--cas-text);margin:10px 0 0;
+  overflow-wrap:anywhere}
+/* a meal plan's overview: one line per meal, shared ingredients as chips */
+.cas-meal-plan{border:1px solid var(--cas-divider);border-radius:8px;padding:8px 14px;
+  background:var(--cas-page)}
+.cas-meal-row{font-size:14px;line-height:24px;color:var(--cas-text);overflow-wrap:anywhere}
+.cas-meal-row .n{font-weight:700;margin-right:6px}
+.cas-meal-chip{display:inline-block;max-width:100%;background:var(--cas-pill-bg);
+  border:1px solid var(--cas-border);border-radius:12px;padding:0 8px;font-size:12px;
+  line-height:18px;color:var(--cas-text);overflow-wrap:anywhere}
+.cas-meal-missing{color:var(--cas-text-2)}
 .cas-notice{border:1px solid var(--cas-border);border-left:4px solid var(--cas-link);
   background:var(--cas-notice-bg);border-radius:8px;padding:10px 14px;font-size:14px;color:var(--cas-text)}
 .st-key-cas_intents [data-testid="stText"]{font-size:13px;padding:2px 10px;border:1px solid var(--cas-border);
@@ -545,6 +577,9 @@ def _dev_details() -> bool:
 # Pipeline-state notes hidden from users; backend strings unchanged (evals match)
 _REASON_TRANSLATIONS = {
     "(beyond reranked pool — embedding-similarity order)": "",
+    # 2026-12-01: rows a device ask read from the catalog (app/device_catalog.py) carry no
+    # embedding score, so their tail note names the catalog order instead.
+    "(beyond reranked pool — catalog match order)": "",
     "(rerank disabled)": "",
     "(rerank unavailable — embedding score only)": "",
 }
@@ -1113,21 +1148,34 @@ def _card_body(product: dict, *, cart_ns: str, view_key: str, from_grid: bool,
 
 
 def render_grid_card(product: dict, rank: int = 0, key_ns: str = "", bundle_type=None,
-                     related: bool = False):
+                     related: bool = False, caption: str | None = None):
     """Grid card; a bundle card is one component + its `alternatives` as Option tabs.
 
     The title button key stays `grid_{key_ns}_{cid}`: Back scrolls to `.st-key-<key>`.
     related: a "Related items" button per product, keyed `related_{key_ns}_{cid}` (never
-    `grid_*`: the title-link CSS and the tests' title lookups read that prefix)."""
+    `grid_*`: the title-link CSS and the tests' title lookups read that prefix).
+    caption: a meal plan's card (2026-12-01). Given at all, the card always names its
+    ingredient (the product title may not say "eggs"), with or without Option tabs; a
+    non-empty one is a plain-text line under it ("Used in: A · B"), escaped here."""
     cid = product.get("catalog_index")
     shell_key = f"card_{surface()}_{key_ns}_{cid}" if cid is not None else None
     with st.container(border=True, key=shell_key):
         alternatives = product.get("alternatives") or []
         options = [product] + list(alternatives)
-        if alternatives:
+        if caption is not None:
             ingredient = product.get("source_intent")
             bui = bundle_ui(bundle_type) or BUNDLE_UI["recipe"]
             if ingredient:
+                line = f"{bui['slot_label']} **{escape_md(ingredient)}**"
+                if alternatives:
+                    line += f" — {len(options)} {bui['slot_word']} to choose from"
+                st.caption(line)
+            if caption:
+                st.caption(escape_md(caption))
+        if alternatives:
+            ingredient = product.get("source_intent")
+            bui = bundle_ui(bundle_type) or BUNDLE_UI["recipe"]
+            if ingredient and caption is None:
                 st.caption(
                     f"{bui['slot_label']} **{escape_md(ingredient)}** — "
                     f"{len(options)} {bui['slot_word']} to choose from"
@@ -1157,18 +1205,164 @@ def render_mini(item: dict, key_prefix: str, *, width=None):
 
 
 def render_product_grid(products: list, *, key_ns: str = "", bundle_type=None,
-                        per_row: int = 4, related: bool = False) -> None:
+                        per_row: int = 4, related: bool = False,
+                        captions: dict | None = None) -> None:
     """Rows of `per_row` cards (two per row on a phone, by CSS). related = the page's
     "Product recommendations" setting: with it off the product page has no suggestions,
-    so the cards offer no "Related items" button."""
+    so the cards offer no "Related items" button. captions: a meal plan's section,
+    {source_intent: note} (render_grid_card's `caption`; a slot not in it gets '')."""
     with st.container(key=f"cas_grid_{key_ns or 'main'}"):
         for row_start in range(0, len(products), per_row):
             cols = st.columns(per_row, gap="medium")
             for col, (offset, product) in zip(
                     cols, enumerate(products[row_start:row_start + per_row])):
                 with col:
+                    caption = (None if captions is None
+                               else captions.get(product.get("source_intent"), ""))
                     render_grid_card(product, rank=row_start + offset + 1, key_ns=key_ns,
-                                     bundle_type=bundle_type, related=related)
+                                     bundle_type=bundle_type, related=related,
+                                     caption=caption)
+
+
+# ---- meal plans (2026-12-01) ----------------------------------------------------------
+def meal_plan_view(plan) -> dict | None:
+    """The API's `meal_plan` as drawable data, or None (absent, null, malformed, or fewer
+    than two drawable meals -- the API's rule: two meals or no plan -- and the page then
+    renders the bundle as before). {"meals": [{"name", "ingredients", "missing"}]}; the
+    shared ingredients are derived from the meals' lists by meal INDEX, so a meal this
+    reader dropped can never leave a dangling index. Two meals of one name are told apart
+    ("Omelette", "Omelette (2)"): every heading and "Used in" caption names one meal.
+    Pure; nothing escaped here."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("meals"), list):
+        return None
+    meals, seen = [], {}
+    for meal in plan["meals"]:
+        if not isinstance(meal, dict):
+            continue
+        name = _text(meal.get("name"))
+        ingredients = [t for t in meal.get("ingredients") or [] if isinstance(t, str) and t]
+        missing = [t for t in meal.get("missing") or [] if isinstance(t, str) and t]
+        if name and (ingredients or missing):
+            n = seen[name.casefold()] = seen.get(name.casefold(), 0) + 1
+            meals.append({"name": name if n == 1 else f"{name} ({n})",
+                          "ingredients": list(dict.fromkeys(ingredients)),
+                          "missing": list(dict.fromkeys(missing))})
+    return {"meals": meals} if len(meals) >= 2 else None
+
+
+def _meal_users(meals: list) -> dict:
+    """{ingredient: [meal index]} in first-use order (meal 1's list first). By index, not
+    name: two meals of one name still share (2026-12-01 review)."""
+    users: dict = {}
+    for i, meal in enumerate(meals):
+        for term in meal["ingredients"]:
+            idx = users.setdefault(term, [])
+            if i not in idx:
+                idx.append(i)
+    return users
+
+
+def _shared_terms(view: dict, results: list) -> list:
+    """The ingredients two or more meals use that have a slot on the page, in the API's
+    slot order (`results`: the shared group first, a slot the reranker rejected last)."""
+    pos: dict = {}
+    for i, slot in enumerate(results or []):
+        pos.setdefault(slot.get("source_intent"), i)
+    users = _meal_users(view["meals"])
+    return sorted((t for t, idx in users.items() if len(idx) > 1 and t in pos),
+                  key=pos.__getitem__)
+
+
+def meal_plan_blurb(view: dict, results: list) -> str:
+    """The plan's one-line intro: it names the "Shared across your meals" section only
+    when the page draws one. Fixed copy and an int; nothing to escape."""
+    key = "blurb" if _shared_terms(view, results) else "blurb_plain"
+    return MEAL_PLAN_UI[key].format(n=len(view["meals"]))
+
+
+def meal_overview_html(view: dict) -> str:
+    """One line per meal: its name in bold, then its ingredients, a shared one as a chip
+    ("eggs · 2 meals"), one the store lacks greyed. Every value through esc. Pure."""
+    users = _meal_users(view["meals"])
+    rows = []
+    for meal in view["meals"]:
+        missing = set(meal["missing"])
+        items = []
+        for term in meal["ingredients"]:
+            n = len(users.get(term, ()))
+            if term in missing:
+                items.append(f'<span class="cas-meal-missing">{esc(term)} (not found)</span>')
+            elif n > 1:
+                label = MEAL_PLAN_UI["n_meals"].format(n=n)
+                items.append(f'<span class="cas-meal-chip">{esc(term)} · {esc(label)}</span>')
+            else:
+                items.append(esc(term))
+        rows.append(f'<div class="cas-meal-row"><span class="n">{esc(meal["name"])}</span>'
+                    f'{" · ".join(items)}</div>')
+    return f'<div class="cas-meal-plan">{"".join(rows)}</div>'
+
+
+def subheading_html(text: str) -> str:
+    """A meal plan's sub-section heading (17px bold, `cas-meal-h`); escaped (a meal name
+    is model text)."""
+    return f'<div class="cas-meal-h">{esc(text)}</div>'
+
+
+def render_meal_plan(results: list, plan, *, key_ns: str = "", related: bool = False) -> bool:
+    """A recipe bundle planned as meals: the overview, then "Shared across your meals (buy
+    once)" -- each shared slot ONCE, with "Used in: A · B" -- then one section per meal
+    (its own slots; the shared ones it uses named in a caption; what the store lacks as
+    "Not found in this store"). Slots map to meals by `source_intent`. Each section is its
+    own grid (key_ns f"{key_ns}meal_s", f"{key_ns}meal{i}"), so no widget key repeats;
+    a slot no meal names (none, by the API's construction) goes last under "Also on your
+    list". Every section draws its slots in the API's order (`results`), which main.py sets
+    with meal_plan.order: the shared slots in first-use order, each meal's own in that meal's
+    ingredient order, a slot the reranker rejected last within each group (the "Also uses"
+    caption lists the shared ones in the meal's ingredient order). Returns False, drawing
+    nothing, when `plan` is not a usable meal plan."""
+    view = meal_plan_view(plan)
+    if view is None:
+        return False
+    meals = view["meals"]
+    by_term: dict = {}
+    pos: dict = {}
+    for i, slot in enumerate(results):
+        by_term.setdefault(slot.get("source_intent"), slot)
+        pos.setdefault(slot.get("source_intent"), i)
+    users = _meal_users(meals)
+    shared = _shared_terms(view, results)
+    st.html(meal_overview_html(view))
+    placed: set = set()
+    if shared:
+        st.html(subheading_html(MEAL_PLAN_UI["shared_heading"]))
+        render_product_grid(
+            [by_term[t] for t in shared], key_ns=f"{key_ns}meal_s", bundle_type="recipe",
+            related=related,
+            captions={t: MEAL_PLAN_UI["used_in"] + " · ".join(meals[i]["name"]
+                                                              for i in users[t])
+                      for t in shared})
+        placed.update(shared)
+    for i, meal in enumerate(meals):
+        st.html(subheading_html(meal["name"]))
+        also = [t for t in meal["ingredients"] if t in placed and t in shared]
+        own = sorted((t for t in meal["ingredients"] if t in by_term and t not in placed),
+                     key=pos.__getitem__)
+        if also:
+            st.caption(MEAL_PLAN_UI["also_uses"] + escape_md(", ".join(also)))
+        if own:
+            render_product_grid([by_term[t] for t in own], key_ns=f"{key_ns}meal{i}",
+                                bundle_type="recipe", related=related, captions={})
+            placed.update(own)
+        elif also and not meal["missing"]:
+            st.caption(MEAL_PLAN_UI["all_shared"])
+        if meal["missing"]:
+            st.caption(MEAL_PLAN_UI["missing"] + escape_md(", ".join(meal["missing"])))
+    rest = [s for s in results if s.get("source_intent") not in placed]
+    if rest:
+        st.html(subheading_html(MEAL_PLAN_UI["more_heading"]))
+        render_product_grid(rest, key_ns=f"{key_ns}meal_x", bundle_type="recipe",
+                            related=related, captions={})
+    return True
 
 
 # ---- page furniture -------------------------------------------------------------------
@@ -2291,6 +2485,46 @@ def _render_about(product: dict) -> None:
             st.html(_about_html(parts))
 
 
+_LABEL_WORD_RE = re.compile(r"\w+")
+
+
+def _title_rest(title: str, shared: int) -> str:
+    """The title from its `shared`-th word on, without a ')' the cut left unmatched
+    ("Vintage,32)" -> "32")."""
+    starts = [m.start() for m in _LABEL_WORD_RE.finditer(title)]
+    rest = title[starts[shared]:].strip() if shared < len(starts) else ""
+    if rest.endswith(")") and rest.count(")") > rest.count("("):
+        rest = rest[:-1].rstrip()
+    return rest
+
+
+def variant_labels(variants: list) -> list:
+    """'Also available in' button labels, cut to 40 chars (a repeat is numbered by the
+    caller): the variant's colour; without one, its title from the first word that not
+    every variant title shares at that place ("16.9 oz (Pack of 2)" / "25.4 oz (Pack of
+    2)"; a title the others extend keeps its last word: "Bottle" / "Bottle, Pack of 3");
+    else its title. Pure. Why: since 2026-12-01 Keyword Search also collapses sizes, pack
+    counts and other sellers' copies of one title (KEYWORD_DEDUP), whose long titles
+    usually differ only past the 40th character, so title[:40] gave every button the same
+    text and only "(1)" / "(2)" told them apart. Words only, case-folded: a title that
+    differs by punctuation or case alone keeps its title, as before. Only the colourless
+    variants are compared (the others show their colour): a lone one keeps its title."""
+    titles = [_text(v.get("title")) for v in variants]
+    words = [[w.casefold() for w in _LABEL_WORD_RE.findall(title)]
+             for v, title in zip(variants, titles) if not _text(v.get("color"))]
+    shared = 0
+    if len(words) > 1:
+        for column in zip(*words):
+            if len(set(column)) != 1:
+                break
+            shared += 1
+        if shared and any(len(w) == shared for w in words) and \
+                any(len(w) > shared for w in words):
+            shared -= 1
+    return [(_text(v.get("color")) or _title_rest(title, shared) or " ".join(title.split())
+             or "Option")[:40] for v, title in zip(variants, titles)]
+
+
 def _render_variants(product: dict) -> None:
     """'Also available in': the card's collapsed variants, each opening its own page --
     only when the open product is one of them (a list for another product is stale)."""
@@ -2301,8 +2535,7 @@ def _render_variants(product: dict) -> None:
             not any(v.get("catalog_index") != own for v in variants):
         return
     st.html('<div class="cas-h3">Also available in</div>')
-    labels = [(_text(v.get("color")) or _text(v.get("title")) or "Option")[:40]
-              for v in variants]
+    labels = variant_labels(variants)
     with st.container(horizontal=True, gap="small"):
         for i, (v, label) in enumerate(zip(variants, labels)):
             cid = v.get("catalog_index")

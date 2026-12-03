@@ -10,7 +10,8 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
 - Run API: `uvicorn app.main:app --port 8000 --log-config uvicorn_log.json` from the repo root (app
   logs -> `logs/api.log`; request lines console-only, see safety.md; why and the handler: the
   file's `_comment`). First boot on a new catalog re-encodes ~300K rows (~24h on CPU for the
-  enriched text); later boots hit `.cache/` (~50 s load).
+  enriched text); later boots hit `.cache/` (~50 s load; since 2026-12-01 + ~11-17 s for the
+  keyword product groups and 0.8-1.9 s device warm-up, laptop).
 - Run UI: `streamlit run ui.py` (needs the API running on :8000; light theme from
   `.streamlit/config.toml`). `ui.py` is a thin
   `st.navigation` entry point; the real pages are `pages/ai_search.py` ("AI Search" —
@@ -50,6 +51,21 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   exclusions 5, llm_retry 15, compact_text 38 (554 pass, 7 skips, 0 fail; the same with
   SEARCH_TEXT_COMPACT=true in the environment for the index-touching suites; no
   CAS_SLOW_TESTS run). `python -m eval.eval_page_types --selftest` 3.
+  New 2026-12-01, same runner, fakes only: `test_meal_plan.py` (the meal-ask readers' and the
+  router's tables READ / NOT_READ / ROUTED / NOT_ROUTED / PLANNED / READ_UNROUTED /
+  OTHER_ROUTES, reply shapes, the plan's shared / missing terms, slot order, a chat refine;
+  Decisions: meal plans), `test_score_review_queries.py` (the pre-call bank and its bars, the
+  scorer's verdicts and exit codes, the keyword check on a tiny real engine, `precall()`;
+  Decisions: pre-call review check), `test_error_detail.py` (no provider id, host, key or email
+  in errors[], /healthz, a 500 or a log line: `redact()`'s REDACTED / UNCHANGED tables, provider
+  summaries from real openai / google-genai errors and fakes for databricks-sdk / anthropic /
+  mlflow, `error_code`, every call site, the start-up checks, the 500s, root-logger capture at
+  INFO; Decisions: provider error text redacted). 2026-12-01 counts: guard 46/1, product_type
+  46/1, routing 23, ranking 98/1, eval_page_types 12, api_filters 61/1 (the new skip: a
+  CAS_SLOW_TESTS gate), search_text 20/2, ui 86, llm_memo 33, determinism 19, databricks_bundle
+  59, catalog_taxonomy 40/1, device_role 12/1, score_complex_queries 4, exclusions 5, llm_retry
+  22, compact_text 38, meal_plan 11, score_review_queries 23, error_detail 24 (682 pass, 8 skips,
+  0 fail; no CAS_SLOW_TESTS run on the final tree). `python -m eval.eval_page_types --selftest` 4.
   2026-10-27 counts (pass/skip; every skip an opt-in gate: CAS_SLOW_TESTS, CAS_AUDIT_VARIANTS_PY,
   CAS_TRACE_JSON): guard 44/1, product_type 46/1, routing 22, ranking 72/1, eval_page_types 7,
   api_filters 44, search_text 17/2, ui 74, llm_memo 32, determinism 18, databricks_bundle 53,
@@ -69,6 +85,16 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   run must equal run 1 with 0 provider calls; `--memo off` reports the model's raw stability; never
   the app's memo nor the App's volume). Memo admin, counts only: `python -m app.llm_memo stats`,
   `... purge --query "..."` (or `--stage`, `--older-than-days`, `--expired`, `--to-limit`, `--all`).
+- Pre-call review check, before every review call (REAL LLM calls, memo off: ~2 per query run, 11
+  queries x `--repeats 2`; Decisions: pre-call review check; .claude/rules/eval.md "Pre-call
+  check"): `python -X utf8 -m eval.score_review_queries
+  --run [--repeats 2] [--eyeball FILE]`, or score an existing run: `python -X utf8 -m
+  eval.eval_page_types --mode on --repeats 2 --queries data/review_queries.json`, then `python -X
+  utf8 -m eval.score_review_queries <csv>` (0 LLM; the keyword check and the parity block run by
+  default, `--no-keyword` skips them: INCOMPLETE; also `--json FILE`, `--queries`, `--meta`).
+  Ends with one `VERDICT: READY | NOT READY | INCOMPLETE` line; exit 0 / 1 / 3, 2 = bad arguments.
+  Databricks: `exec(open("databricks/10_page_eval.py").read()); csv_path, rows, verdict =
+  precall()` (`precall(repeats=2, rerank=True)`).
 - Load data: `python -m scripts.load_amazon_data` (reads `data/meta_*` JSONL, writes `data/products_amazon.csv`)
 - Compact search text (LOCAL gte-small only, one-time; Decisions: compact search text): `python -m
   scripts.compact_search_text build` (~11 min, no model encode; `--dry-run` prints the numbers
@@ -91,6 +117,16 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
    general prompt, the general prompt's by itself + `_RETRY_NOTE` -- and phrase objects, one list
    per dish or an "ingredients" list are read (`_coerce_terms` / `_reply_terms`); RECIPE_PROMPT
    handles an ask naming no single dish (Decisions: Review fixes).
+   Since 2026-12-01 (MEAL_PLANS_ENABLED, Decisions: meal plans) `detect_bundle_type` reads, in
+   order: the recipe patterns, outfit (knob on), setup, then -- knob on, never for a styling ask
+   (`is_styling_ask`) -- `meal_plan.routes_meals(q)` -> 'recipe'. A recipe bundle's prompt is
+   `recipe_prompt(q)`: RECIPE_MEALS_PROMPT when `wants_meals` (the knob and
+   `meal_plan.asks_for_meals`), else RECIPE_PROMPT byte for byte. A usable meals reply adds
+   `meals` ([{name, ingredients}], 2 to `meal_plan.MAX_MEALS` = 3) to the understanding: names
+   screened by `query_guard.screen_names` (80 chars), the ingredients interleaved across meals so
+   the MAX_INTENTS cap and the rerank window take from every meal; without one, the reply's flat
+   list is read as before. Only the regex route sends the meals prompt: a general-prompt reply
+   with `bundle_type` recipe gets no plan.
 2. `app/embeddings.py` — sentence-transformers (`thenlper/gte-small`) or OpenAI backend.
 3. `app/search.py` — scatter-gather retrieval across intents, dedup, NaN-safe. TWO
    backends behind one interface (`SEARCH_BACKEND`): `local` = gte-small + numpy
@@ -148,15 +184,35 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
    matches" banner); per-card `variants` / `n_variants` (VARIANT_COLLAPSE). Per request: cached
    pool -> filters -> sort within relevance groups -> variant collapse -> paginate;
    `total_results` / `total_unfiltered` count CARDS, `pool_rows` and every facet count ROWS.
-   /keyword_search does not collapse. Since 2026-10-27 (Decisions: Electronics and Grocery rail):
-   `category` / `item_type` / `works_with` / `condition` / `dietary` params, csv or repeated, the
-   join <= 500 chars (`attributes.parse_filters`: an unknown key, another param's key, a non-string
-   or a longer join is a 422 before any cache read or LLM call); facets `attributes` (sections
+   /keyword_search does not collapse (until 2026-12-01: KEYWORD_DEDUP, below). Since 2026-10-27
+   (Decisions: Electronics and Grocery rail): `category` / `item_type` / `works_with` /
+   `condition` / `dietary` params, csv or repeated, the join <= 500 chars
+   (`attributes.parse_filters`: an unknown key, another param's key, a non-string or a longer
+   join is a 422 before any cache read or LLM call); facets `attributes` (sections
    `{param, label, department, match, hint, values[{key, label, n}], n_values}`) and
    `primary_department` (the department of >= 50% of on-target rows, else null); `filters_applied`
    echoes them; the `store` filter and the Brands facet read `brand` (else `store`). Also: one
    pipeline run per page_cache key at a time (`_pool_once`), the /product recommendations cache,
    `/healthz` `config` + `memo`, header `X-LLM-Memo-Hits` (Decisions: LLM memo, result caching).
+   Since 2026-12-01: every /search, /chat and /unified_search payload carries `meal_plan` (null
+   unless a recipe bundle was planned as meals: `{"meals": [{"name", "ingredients", "missing"}],
+   "shared": [{"term", "meals": [meal index]}]}`; `meal_plan.build` / `order` in `_ranked_pool`,
+   shared slots first, then each meal's own, rejected slots last in each group); a meal plan is
+   served WHOLE on page 1 (total_pages 1; a /chat refine keeps it whole, `meal_plan.restrict`).
+   A device ask's pool short of `_DEVICE_FILL_WINDOWS` (2) x RERANK_INPUT_K core rows can get the
+   family's core rows read from the loaded catalog (drifted path: the best lexical matches; normal
+   path: only titles carrying a shopper word beyond the device noun; else nothing)
+   (`_device_top_up` -> `app/device_catalog.py`,
+   0 retrieval calls; they follow the retrieved pool with `score` None and the tail note
+   "(beyond reranked pool — catalog match order)"; the gate's head share and drift test read
+   the retrieved pool, its core-row counts the pool with them) and one
+   `Device-role ranking: device ask acted|dropped (...)` log line per gated ask (Decisions: E2
+   device fix). `GET /keyword_search` pages one card per PRODUCT (KEYWORD_DEDUP, with `variants` /
+   `n_variants`; `total_results` / `total_pages` count cards, `num_matched` rows) under a family
+   cap (KEYWORD_FAMILY_CAP; Decisions: Keyword Search dedup). `/healthz` config adds `meal_plans`,
+   `keyword_dedup`, `keyword_family_cap`; start-up logs "Device top-up: N families indexed in Xs
+   (N core rows)." and "Keyword product groups built in Xs: rows= products=
+   products_without_style= families=" (counts only).
 7. `app/sponsored.py` — featured/paid-ad layer. Reads `data/sponsored.json` (keyed by
    `parent_asin`). **Gate (flat results) = in the RERANKED pool AND `rerank_score` >
    `SPONSORED_MIN_RERANK_SCORE`** (default 40 = the rerank prompt's ceiling for constraint
@@ -179,6 +235,11 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
    keyword-search ads are labelled on page 1 only (the BM25 top k). Since 2026-10-19
    VARIANT_COLLAPSE never merges an ad with organic rows (`_variant_key` is '' for
    `is_sponsored`): an ad is always its own labelled card, under every sort.
+   Since 2026-12-01 (KEYWORD_DEDUP on) the keyword gate is the first top_k CARDS after the
+   dedup: every sponsored row is its own card on every page (it never absorbs or joins an organic
+   row), labelled on page 1 only and shown unlabelled on pages 2+ (by design: one card list for
+   every page); KEYWORD_FAMILY_CAP never moves an ad (`keyword_dedup.pinned_family_order`); one
+   `sponsored_map()` read per request. KEYWORD_DEDUP=false = the BM25 top-k rows, as before.
 8. `app/recommendations.py` — cross-sell (LLM-proposed complements grounded in the catalog) + upsell (higher Bayesian-rated embedding neighbour). Surfaced on the PRODUCT DETAIL page (per-product), not the results list.
    A typed Fashion anchor upsells only its own `product_type` (2026-10-14; `unknown` / None keep
    the plain neighbour scope). Since 2026-10-27 an anchor with an `item_role` (Electronics device /
@@ -201,7 +262,47 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   `is_core` / `role` (CORE 0, UNKNOWN 1, ACCESSORY 2) / `addon_rank`, `constraint(ask)` (the
   code-written `[product_type]` text). Lexical, acted on only behind main.py's gate (Decisions:
   device-role ranking). `FAMILY_QUERY` (2026-11-19): the generic words main.py's drift top-up
-  retrieves for a family ("smartphone"), never the shopper's.
+  retrieves for a family ("smartphone"), never the shopper's. REMOVED 2026-12-01 (the catalog
+  top-up replaced that retrieval; Decisions: E2 device fix), which added: `names_device_intent`
+  (a translator INTENT read as a short listing -- "smartphone 48MP camera", "Google Pixel 7a" --
+  used only by main's `_intents_name_device`; queries keep the strict reader), `core_columns`
+  (is_core's column part as a whole-frame prefilter), `beyond_family_noun(text, family)` (the
+  shopper's words for the KIND of device: negated clauses, device nouns, `_MODEL_WORDS`,
+  `_SHOPPING_WORDS` and bare numbers removed; '' for "iphone", "iphone 12 pro max", "android
+  phone but not samsung") and `negated_words(text, family)` (the words of the negated clauses,
+  `_NEGATION_RE` / `_CLAUSE_END_RE`: "samsung" in "android phone but not samsung").
+- `app/device_catalog.py` (2026-12-01) — a device family's core rows straight from the loaded
+  frame, no I/O, no LLM, no embedding: `core_rows(family, intents, query, limit, skip_keys, keep,
+  must_match, must_not_match)` ranks them by BM25 over core TITLES (keyword_search's
+  `_tokenize`, idf over that family's core rows) summed over the intents and the query, then
+  Bayesian rating, then catalog position; rows come back in search_products' shape
+  (`search.catalog_rows`) with `score` None and their best intent as `source_intent`;
+  `must_match` / `must_not_match` keep / skip titles sharing a word of 2+ characters. Per-family
+  indexes are built once per frame under per-family locks; `warm(df)` builds all 7 at API
+  start-up (behind TYPE_AWARE_RANKING and DEVICE_ROLE_RANKING; 0.8-1.9 s, 13,778 core rows on the
+  laptop; a failure logs the exception type and leaves the lazy build). Same rows on both
+  backends.
+- `app/meal_plan.py` (2026-12-01) — pure re, no I/O, no LLM: `asks_for_meals(q)` (several meals,
+  or one meal naming no dish: the prompt choice), `plans_meals(q)` (`MEAL_PLAN_PATTERNS`, 8
+  several-meal phrasings, kept apart from translator's `_RECIPE_PATTERNS`), `routes_meals(q)`
+  (`plans_meals` + a cook word `_COOK_SIGNAL` or "ideas" / "plan" at the start, after
+  punctuation or after an `_IDEA_LEAD` word (`_IDEA_SIGNAL`): the routing), vetoes in
+  `_not_a_meal` (`_READY` ready-made meals and brands, `_PET`, `_NOT_FOOD` things to wear, give
+  or decorate with) and `_DISH` (a named dish wins over one meal, never over several);
+  `read_meals(parsed)` (tolerant reply shapes), `interleave`,
+  `build(meals, slots)` / `order(slots, plan, rejected)` / `restrict(plan, slots)` (the response's
+  `meal_plan`). `MAX_MEALS` 3 (a constant, not a knob). Curly apostrophes fold to straight ones.
+- `app/keyword_dedup.py` (2026-12-01) — pure python / numpy / re, no I/O, no LLM: product groups
+  for every catalog row, built ONCE with the keyword index (`build(df)`: the union of (1) the
+  same case- and punctuation-folded title, any store -- under 4 tokens within one store only --,
+  (2) Fashion `search.style_key`, kept as a second array so VARIANT_COLLAPSE decides it per
+  request, (3) same store, the title minus pack phrases and unit quantities (Grocery; colour
+  words kept: flavours) or pack phrases and colour words (the rest), every bare number kept) and
+  a family per row (brand, else store, + department + item_category, or product_type for
+  Fashion); `family_order` / `pinned_family_order` (Stage B: `FAMILY_WINDOW` 12,
+  `FAMILY_DEPTH` 144, `FAMILY_HEAD` 36, `FAMILY_SHARE` 0.5); `brand_named` (every brand word a
+  query word). Read by `KeywordSearchEngine.search_page`; `search()` still pages one card per
+  catalog row (/unified_search, KEYWORD_DEDUP=false).
 - `app/exclusions.py` (2026-11-19) — pure re, no I/O, no LLM: what the shopper said they do NOT
   want. `requested(query)` -> frozenset of 58 closed-vocabulary keys (patterns, trims, cuts,
   lengths, colours, materials) named after a negation cue ("isn't floral, isn't too short" ->
@@ -378,13 +479,14 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   Measured, gpt-oss-20b translator only, 1 sample each, 0 fell back: home office = desktop, 24-inch
   monitor, keyboard, mouse, webcam, mic, SSD (no blanket); gaming under $500 = PC + 4 peripherals;
   cozy desk = lamp, string lights, desk mat, mug warmer, throw blanket, plant, speaker (0 tech).
-  Pins (test_query_guard, 7 translator prompts now): QUERY_EXPANSION a56801f1 (94fffb8d since
+  Pins (test_query_guard, 7 translator prompts then; 8 since 2026-12-01, RECIPE_MEALS_PROMPT
+  a36ed789): QUERY_EXPANSION a56801f1 (94fffb8d since
   2026-10-19: "QE CLOTHING rule amended"; d3e184c6 since 2026-10-27: "QE and rubric amended for
   devices and gifts"), QUERY_EXPANSION_OUTFIT
   167a8685 (= the old QE), SETUP b8b7b8bf; OUTFIT/RECIPE/HYDE/HYBRID unchanged; `prompts_sha` also
   hashes the legacy prompt (and the rubric changed); leak-detector recall 146/162 = 0.901 (floor
-  0.85, >= 80 lines; 155/171 = 0.906 since 2026-10-19, 165/184 = 0.897 since 2026-10-27, recomputed
-  with the test's own loop).
+  0.85, >= 80 lines; 155/171 = 0.906 since 2026-10-19, 165/184 = 0.897 since 2026-10-27, 169/189 =
+  0.894 since 2026-11-19, 187/208 = 0.899 since 2026-12-01, recomputed with the test's own loop).
   REVERT = git revert (undoes both). `OUTFIT_BUNDLES_ENABLED=true` keeps
   SETUP_PROMPT narrowed but restores the old mood-keeping setup bullet in the general prompt
   (inferred setups).
@@ -452,9 +554,11 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   (itself first) and `n_variants`; cached rows are never mutated. Why: graders tagged 60 duplicate
   cards in 32 of 41 queries ("Hubby & Wifey" tee at #1-3). Fashion only (the key drops 1-2 digit
   numbers, which name models elsewhere); an ad never merges (Architecture 7); /keyword_search does
-  not collapse (BM25-offset paging). Misses: cross-seller copies, colour/size tokens the key lacks
-  (Brooks Revel x3, tux shirts by neck size). Replay: eval.md "Apparel battery" (lenient dips:
-  graders scored a duplicate 1). Partly closes Open work P2. REVERT = `VARIANT_COLLAPSE=false`.
+  not collapse (BM25-offset paging; since 2026-12-01 it pages its own product groups, which use
+  this key for Fashion while this knob is on: Decisions, Keyword Search dedup). Misses: cross-seller
+  copies, colour/size tokens the key lacks (Brooks Revel x3, tux shirts by neck size). Replay:
+  eval.md "Apparel battery" (lenient dips: graders scored a duplicate 1). Partly closes Open work
+  P2. REVERT = `VARIANT_COLLAPSE=false`.
 - **Fit words, age and attribute tiers in the rerank window** (owner call 3, 2026-10-19; inside
   TYPE_AWARE_RANKING, its REVERT covers them). Why: "petite work pants" read as gender-unstated (2x
   depth, 6 of 15 window seats men's); x02 "running shoes for flat feet" seated 6 kids' shoes; 5 real
@@ -693,8 +797,10 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   not an age signal". `prompts_sha` =
   `llm_memo.prompts_digest()`, 12 hex over the 7 translator prompts, the rubric, ASSISTANT_PROMPT and
   COMPLEMENTARY_PROMPT: now 0af957a6337a (the snapshot's 9-prompt f448928b67aa became 1685ce703d24 by
-  adding COMPLEMENTARY_PROMPT, no prompt edit). Measured, QE only (gpt-oss-20b, translator only,
-  paired, 1 sample per arm; eval.md "QE A/B"): context set P@10 0.450 -> 0.463 (a TIE),
+  adding COMPLEMENTARY_PROMPT, no prompt edit; 1aee3c86f3aa since 2026-11-19, and 4e7900006a79 over
+  8 translator prompts since 2026-12-01: RECIPE_MEALS_PROMPT added). Measured, QE only
+  (gpt-oss-20b, translator only, paired, 1 sample per arm; eval.md "QE A/B"): context set P@10
+  0.450 -> 0.463 (a TIE),
   MRR 0.638 -> 0.615, NDCG 0.470 -> 0.481, P@1 0.562 -> 0.500, 6 wins / 6 losses / 4 ties, 0 fell back
   (no-LLM control 0.319; 0.450 is the first eval-set number for 94fffb8d); keyword set 14 of 18 (token
   cap) P@10 0.986 -> 0.979. The bullets also fire off target: "a gift for someone who loves spicy
@@ -742,6 +848,10 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   1aee3c86f3aa): an ask naming no single dish (a meal, a goal, several meals) gets up to three
   simple dishes' ingredients, each once, shared across meals; `search_terms` is always one flat
   list, never empty for a food request. The regex still routes every "ingredients" ask there.
+  Since 2026-12-01 (MEAL_PLANS_ENABLED, default on) a recipe ask `meal_plan.asks_for_meals` reads
+  (one meal naming no dish, or several meals: G1, G5) gets RECIPE_MEALS_PROMPT instead
+  (Decisions: meal plans); this paragraph still serves the other no-dish asks and every recipe ask
+  with the knob off.
   (3) **Stated exclusions** (`app/exclusions.py`; inside TYPE_AWARE_RANKING, flat pages only, no
   knob of its own, nothing new in the page_cache key: the query and that knob decide it). Why: F7
   served floral dresses -- an embedding cannot read "not" (the floral rows score highest) and the
@@ -757,7 +867,12 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   it), a pool with fewer than `_DRIFT_MIN_CORE` (3) core rows gets ONE more `search_products`
   call for `device_role.FAMILY_QUERY[family]` ("smartphone"), new rows merged in raw score order
   (`_device_top_up`, log "topped up"), and with >= 3 core rows the gate acts on the drifted head
-  (log `drifted_pool`). Cost: one retrieval call, only on such a query.
+  (log `drifted_pool`). Cost: one retrieval call, only on such a query. SUPERSEDED 2026-12-01
+  (Decisions: E2 device fix): no retrieval call and `FAMILY_QUERY` removed -- the family's core
+  rows come from the loaded catalog (`app/device_catalog.py`) until the pool holds 2 x
+  RERANK_INPUT_K of them, the drift test counts only Electronics rows with an `item_category`,
+  intents are read as listings (`names_device_intent`), and both log lines became one
+  `device ask acted|dropped (...)` line.
   Measured, live LOCALLY (qwen3.8-27b + gte-small, 1 sample each, memo off; not the App's
   models; BEFORE = the same harness on the pre-fix tree the same day): G5 BEFORE fell back
   (translate LLMError, the recipe prompt's empty list), AFTER a recipe bundle in 1 translate call,
@@ -770,7 +885,9 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   test_llm_retry 15 (7 fail with the retries removed), test_ranking +5 (exclusions, drift top-up,
   drifted gate, the "dishwasher tablets" collision). NOT measured: anything on Databricks (the
   App needs 09 `stage()` -> `app_deploy()`), the App's log lines for G1 / G5 / E2 ("Translator
-  failed ..." / "Rerank failed ..." carry the exact failure), the demo model, any eval set
+  failed ..." / "Rerank failed ..." carry the exact failure on the pre-2026-12-01 code the App
+  runs; since 2026-12-01 a type, a status and codes only: Decisions: provider error text
+  redacted), the demo model, any eval set
   (recipe_eval on the new RECIPE_PROMPT included), the cross-vertical guard.
   NOT changed (owner questions): F5 "better results in later pages" and E6 "keyword search does
   as well": only RERANK_INPUT_K (15) rows are judged, so pages 2+ are raw embedding order (E6
@@ -822,6 +939,252 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   use_case 'audio' on a digitizer: those rules' owner call). Bump `COMPACT_VERSION` when an
   encoded sidecar's rules change (it names the sidecar and the cache). REVERT =
   `SEARCH_TEXT_COMPACT=false` (the default).
+- **Nov 26 round** (the 2026-11-26 "CAS Update" meeting, Sai + Niharika, reviewing the Databricks
+  App on the review bank -- ids as in Review fixes; the work dated 2026-12-01). Asks: (1) E2 still
+  showed digital cameras on the App, and there "might be some more cases in electronics"; (2) G1
+  / G5: "top three meals and by each meal what is the combination of products that you can use
+  and cross use"; (3) Keyword Search repeats on E6: "repeat should not be there"; (4) "all these
+  checks you should be doing before we come to the call"; (5) inaccuracies in the deck. Done, one
+  bullet each below: (1) E2 device fix, (2) meal plans, (3) keyword dedup, (4) the pre-call
+  check; (5) the deck, flyer and blurb in `collateral/` corrected and rebuilt (uncommitted; their
+  generator scripts sit only in the 2026-12-01 session archive, a TEMP scratchpad on the dev
+  laptop). The meeting's other items: Open work, "Nov 26 meeting items". Everything is PENDING Sai
+  / Niharika confirmation, uncommitted, NOT deployed to the App (09 `stage()` -> `app_deploy()`)
+  and unrun on Databricks. Evidence, LOCAL only (gte-small + Groq qwen3.8-27b, memo off,
+  RERANK_INPUT_K 15, 1 sample each): the pre-call check (VERDICT READY, 23 calls, 55,671 tokens,
+  on the tree before the device page-2 fill and the meal-routing fix), the meal translations (4
+  calls, 3,831 tokens) and a final E2 + one meal ask check (4 calls, 9,172 tokens); everything
+  else 0 LLM (real catalog, fakes). `prompts_sha` 1aee3c86f3aa -> 4e7900006a79, by ADDING
+  RECIPE_MEALS_PROMPT (a36ed789); QE d3e184c6, RECIPE 9b2ac554, SETUP b8b7b8bf and the rubric
+  089fb621 unchanged. NOT measured: Databricks (gte-large-en + Qwen3-Next), the App, the demo
+  model gpt-oss-120b, any eval set, a visible browser.
+- **E2 device fix: catalog top-up, page-2 fill, negation reader** (2026-12-01, Nov 26 ask 1;
+  inside DEVICE_ROLE_RANKING, so inside TYPE_AWARE_RANKING, flat pages only; no new knob, no
+  page_cache key, prompt, `prompts_sha` or ROW_TEXT_CASE change; PENDING Sai / Niharika
+  confirmation). Why: the catalog holds ~60 real phones against ~3,300 core cameras and ~2,000
+  titles sold FOR a smartphone; the 2026-11-19 top-up (one more retrieval of "smartphone", top 30)
+  found 3 core phones of 30 on gte-small; the strict reader took E2's listing-style intents
+  ("smartphone 48MP camera", "smartphone, long battery life", "Google Pixel 7a") for a camera, a
+  battery and nothing, so the drift path could not open; 15 real handsets were filed as cameras,
+  parts, protection plans or nothing. Then a local live E2 (the pre-call run) showed 12 phones on
+  page 1 and, after the 15th phone, 9 non-phones on page 2 (core_top24 0.625: among them a
+  tablet, a document camera, an IP camera and digital, 35mm and travel cameras; E2's bad-item
+  regex matched 2, items_bad_top24 2). Mechanism: (1) taxonomy: Galaxy J / M / S II-IV and
+  Xperia handsets (`_PHONE_NEXT`), a listing's own "no / without / U.S. warranty" is no
+  protection plan, a "phone pocket" is a pouch, "faraday" an add-on: core phones 49 -> 61
+  (tablet 476 -> 478, laptop
+  2,245 -> 2,244, camera 3,259 -> 3,258); 14 of the 15 handsets read as phones, the 15th is a
+  pinned misread. (2) Intents are read as listings (`device_role.names_device_intent`, only in
+  `_intents_name_device`), and the drift test counts only Electronics rows with an
+  `item_category` (a gte-small "dishwasher tablets" head of uncategorized kitchen odds had passed
+  it). (3) `_device_top_up` reads the family's core rows from the catalog (`app/device_catalog.py`,
+  Architecture; 0 retrieval or embedding calls, the same rows on both backends) while the pool
+  holds fewer than `_DEVICE_FILL_WINDOWS` (2) x RERANK_INPUT_K core rows (30 at K=15, 60 at K=30;
+  ROWS, before VARIANT_COLLAPSE): DRIFTED path (`_drifted_device_pool`) = the family's best
+  lexical matches; NORMAL path (the family leads the raw head, >= 1 retrieved core row) = only
+  titles carrying a shopper word beyond the device noun (`beyond_family_noun`; "iphone", "ipad",
+  "kindle" read nothing; "kids phone", "toy phone", "phone for seniors" read nothing either:
+  topped_up 0, measured before the page-2 fill). The rows
+  read in follow the retrieved pool with `score` None; the gate (`_device_gate(head=)`) reads
+  the head share and the drift test on the retrieved pool, but its core-row counts (>= 1, and
+  `_DRIFT_MIN_CORE` 3 on the drifted path) on the pool WITH them, so a drifted ask can act on
+  rows retrieval never found (the normal path reads nothing without a retrieved core row); a
+  dropped ask removes them. When retrieval already holds RERANK_INPUT_K core rows the window is,
+  row for row, the one without them (`_flat_window(retrieved=)`) and they only extend the unjudged
+  band: the PAGE-2 FILL. (4) Negation: `device_role.negated_words` -> `core_rows(must_not_match=)`
+  on both paths, and `beyond_family_noun` drops negated clauses ("android phone but not samsung"
+  reads nothing; the draft read two Samsungs onto page 2). Logs (counts only, never the family):
+  `Device-role ranking: device ask acted (path=normal|drifted, core_pool=N, topped_up=N,
+  core_window=N).` / `... device ask dropped (minority_pool|no_core_rows, core_pool=N,
+  read_in=N).`; eval_page_types' `device_gate` / `topped_up` read them. Measured, 0 LLM (real
+  catalog, gte-small, fake translator, two stand-in rerankers), before the page-2 fill: the
+  review's 36 device cases x 2: the normal path read 0 rows (the first draft 20-30 per run), 62
+  of 72 windows and page 1s identical to HEAD (the other 10, inferred, by the retyped handsets);
+  E2 in three simulated-drift intent sets: window 15 of 15 phones, page 1 12 of 12 (HEAD 0-3 of
+  15); 40 of 41 single-intent rows and 0 of 23 recorded Oct 30 queries changed; "dishwasher
+  tablets", "electrolyte tablets" drop as minority pools (read_in 0); a catalog read 8-70 ms warm
+  (the 2026-11-19 retrieval top-up: median 615 ms); after the fill and negation, 61 queries x 2:
+  no window, gate or non-device page changed.
+  Live LOCAL (Groq qwen3.8-27b, gte-small, memo off, K=15, 1 sample, 2026-12-01): E2 path=normal,
+  core_pool=20, topped_up=10, core_window=15; pages 1+2 24 of 24 phones by `is_core` (core_top24
+  1.00), page 2 from page_cache at 0 calls; 176 results, not weak, 0 ads; 5,221 tokens in 2 calls.
+  Page 2 is UNJUDGED lexical fill (an unblinded read of its titles: 4 of 12 old basic camera
+  feature phones, 1 former flagship despite "not flagship-priced", 23 of 24 one brand);
+  core_top24 counts the device class, not fit. The App's E2 takes the DRIFTED path (gte-large-en;
+  inferred: its pool was never recorded): untested live. If the App's head is instead phone-led
+  with 0 core phones (accessories), the normal path reads nothing and the ask still drops
+  (no_core_rows), as before the round. Residuals: the negation reader is lexical
+  and English-only (implied negations -- "flagship-priced", "too pricey" -- are missed; "no
+  contract phone" blocks "contract" titles, so only fewer rows; "not an iphone" blocks nothing);
+  "red phone" reads nothing (page 2 0 of 12 phones under the md5 stand-in reranker); the normal
+  path needs one shopper word ("unlocked android phone but not samsung" read in an iPhone 12
+  Mini); those words keep the shopper's filler ("need", "great"), and E2's fill matched partly on
+  them and on "camera" / "battery", which read in old camera feature phones; the fill can stop
+  short of the target and does not follow page size; totals and facet counts grow by up to 15
+  rows. Outside the knob: the taxonomy retyping (core phones 49 -> 61; the rail's Category / Item
+  type and the upsell's role scope read it). REVERT = `DEVICE_ROLE_RANKING=false` (the top-up,
+  fill and readers' effect, with the rest of that knob); the taxonomy rows: git revert (with the
+  rest).
+- **Keyword Search dedup = `KEYWORD_DEDUP` + `KEYWORD_FAMILY_CAP`** (2026-12-01, Nov 26 ask 3;
+  `app/config.py`, read as `cfg.` per request, 0 LLM, no cache key (/keyword_search has no cache);
+  PENDING Sai / Niharika confirmation, the cap PROVISIONAL). Why: /keyword_search paged raw BM25
+  rows, so one listing sold by two stores, a belt in six sizes or a tea in three pack counts each
+  took several seats ("men's leather belt": 10 of 12 page-1 cards were two products), and E6's
+  page 1 held 7 Amazon Echo listings -- different products, which no dedup merges. Stage A
+  `KEYWORD_DEDUP` (default true): one card per product (`app/keyword_dedup.py` groups,
+  Architecture), the group's first-ranked matched row, its other matched rows as `variants` /
+  `n_variants` (the /search shape; a colourless variant is labelled by the part of its title the
+  others do not share, `ui_common.variant_labels`); `total_results` / `total_pages` count cards,
+  `num_matched` rows; the "N products contain these keywords." caption shows only when the API
+  sends no total, and Developer details add "· N matching listings shown as M products". Stage B
+  `KEYWORD_FAMILY_CAP` (default 3; 0 = off; only with KEYWORD_DEDUP): at most N cards of one family
+  in any 12 consecutive cards of the first 144, an excess card moved down, never out; exempt: a
+  family holding half of the first 36 cards, a family whose brand the query names (every brand
+  word a query word), and every ad card (Architecture 7). Measured offline (real enriched catalog,
+  0 LLM): 299,972 rows -> 289,915 products (295,604 with VARIANT_COLLAPSE off), 112,661 families;
+  redundant cards on pages 1-3 of 34 review queries 53 -> 17; E6 page-1 Amazon cards 7 -> 3; the
+  cap changes page 1 on 4 of 34 review and 2 of 30 product-line queries and costs on-target cards
+  there ("alexa": 3 Echo Dots -> a floodlight camera, a remote and a screen protector; "levi's
+  jeans": a jeggings card -> a Levi's tee); 33 of 2,291 multi-row non-Fashion groups differ only by
+  a pack count and merge by design (battery 3- / 4-pack, the Yongnuo one- / two-flash kit; the slow
+  test allows <= 66); real ads: 1 ad card in the first 144 cards of any query, never moved by the
+  cap.
+  Pre-call keyword bars (dedup on, cap 3): every row passes but M1, KNOWN (the WOCCI 20mm / 22mm
+  band pair: one photo, two cards, `style_key` keeps "20mm"); with KEYWORD_DEDUP off F7, G5, E6 and
+  M2 fail. Cost: the groups build once with the keyword index, ~11-17 s on the laptop on top of
+  ~38 s of BM25, RSS +49 MB (one reviewer's measurement); the App's 2 vCPU unmeasured. NOT
+  browser-checked. Residuals: a one-word brand that is also a common word counts as named
+  ("Smart" on "smart plug"); same-title copies from other sellers keep "(1)" / "(2)" labels (no
+  store in `variants`); `keyword_dedup` imports private names from `app/search.py`. REVERT =
+  `KEYWORD_DEDUP=false` (the pre-2026-12-01 payload byte for byte; the cap then does nothing);
+  `KEYWORD_FAMILY_CAP=0` keeps Stage A alone.
+- **Meal plans = `MEAL_PLANS_ENABLED`** (2026-12-01, Nov 26 ask 2; default true, `app/config.py`
+  and `.env.example`, read as `cfg.` at call time; in the page_cache key at index 5 (after the
+  translator mode, before the LLM identity); `meal_plans` in effective_config / `/healthz` and
+  run_eval's MLflow params; PENDING Sai / Niharika confirmation). Why: since 2026-11-19
+  RECIPE_PROMPT folded up to three dishes into ONE flat list: the shopper never saw which meal an
+  item was for or which items do double duty. Mechanism: routing and the prompt choice
+  (Architecture 1, `app/meal_plan.py`); RECIPE_MEALS_PROMPT (a36ed789, 1,509 chars) =
+  RECIPE_PROMPT's text with its no-dish paragraph rewritten: three simple dishes ("or fewer when
+  the shopper asks for fewer") planned together to share ingredients, each in a "meals" list (name
+  + its own ingredients, a shared ingredient worded alike), every ingredient once in search_terms;
+  pinned in test_query_guard with a provenance comment; RECIPE_PROMPT stays 9b2ac554 byte for
+  byte for single-dish asks (their memo keys and recipe_eval do not move); leak-detector recall
+  187/208 = 0.899. The reply's 2-3 meals become `meal_plan` over the bundle's slots (Architecture
+  6: an ingredient two meals share is ONE slot; a listed item no meal uses is not searched, counts
+  logged); the plan is one page. UI (AI Search and the Assistant, `ui_common.render_meal_plan`,
+  SKIN tokens, escaped): an overview with shared chips, "Shared across your meals (buy once)"
+  (each shared slot once, "Used in: A · B"), one section per meal ("Also uses, from the shared
+  list: ...", "Not found in this store: ..."), no pager; on AI Search the intents move under
+  Developer details. Never a meal ask, routed or not: a ready-made meal or brand ("frozen
+  dinners", "lean cuisine dinners", "meal kit"), a pet's meals, something to wear, give or
+  decorate with ("outfit ideas for brunches this weekend"); a several-meal phrase routes only next
+  to a cook word (`_COOK_SIGNAL`) or an "ideas" / "plan" that no other noun owns (`_IDEA_SIGNAL`)
+  ("dinners for the week" keeps today's page, "dinner ideas" routes, "party ideas for dinners
+  this weekend" does not).
+  Measured, 0 LLM: 2,362 query strings in 12 `data/*.json` files: 0 route or prompt moves knob on
+  or off, the meals prompt only for G1 and G5; 299,972 titles: `plans_meals` 23, `routes_meals`
+  12, `asks_for_meals` 39; grids: a review's non-food grid 0 of 90 routed, other non-food heads 10
+  of 220 (all "budget plan for ..."), food heads 410 of 420 (the 10 misses "dessert ideas ...").
+  Live LOCAL (Groq qwen3.8-27b, memo off, 1 sample each): translator only, 1 call each (3,831
+  tokens for 4): G1 3 meals (1 shared ingredient), G5 3 meals (4 shared: onions in all 3; bell
+  peppers, olive oil and cheddar in 2 each), "ingredients for three easy dinners this week" 3
+  meals (2 shared); "what groceries do I need for a week of healthy lunches" got the general
+  prompt and a flat 10-item list, so `MEAL_PLAN_PATTERNS[2]` now takes up to three describing
+  words, and on the final tree (app
+  path, 2 calls, 3,951 tokens) it got RECIPE_MEALS_PROMPT, 3 meals (7 / 9 / 9 ingredients), 4
+  shared, 0 missing, 21 slots on 1 page. The pre-call run: G1 3 meals / 1 shared, G5 3 / 4 (the
+  same intents as the translator run: Groq's seed, not independent). Quality residuals seen live:
+  cross-use is partial (the prompt says "prefer"; one plan shared only garlic and onion over three
+  proteins); a meal named "Spinach and Feta Omelet" listed cheddar and no feta; several first
+  products were the wrong form (taffy "Bit O Honey" for honey, cheese powder, onion salt; under a
+  neutral stand-in reranker); with 21 slots and a 15-row window 7 slot primaries went unjudged, 2
+  of 4 shared terms got a seat, and an Electronics "Eye Pads (CUCUMBER)" listing the reranker left
+  out led the page (recipe bundles have no department filter; an omitted row reads as unjudged).
+  Routing residuals (0 LLM): a trailing "ideas" after a non-food noun outside `_NOT_FOOD` still
+  routes ("wine for dinners this weekend ideas", "a plan for dinners this week"), and so does a
+  non-food ask with a cook word ("make reservations for dinners this weekend"); "groceries for
+  horse dinners" routes (the pet veto has no horses); a recipe-routed setup ask gets the meals
+  prompt ("streaming setup to cook dinners this week"); the camping veto leaves "ingredients for
+  three camping dinners" without a plan; sharing matches case- and spacing-folded text only
+  ("chicken breast" / "chicken breasts" are two slots). The LLM memo pins the first accepted
+  reply: a meals-prompt reply with no usable meals (its flat list used) keeps that query
+  plan-less on every repeat until `python -m app.llm_memo purge --query "..."` and a restart.
+  NOT measured: Qwen3-Next (08's new "meal plan: three easy dinners" row unrun), the demo model,
+  any eval set (none holds a meal ask but G1 / G5), a visible browser. REVERT =
+  `MEAL_PLANS_ENABLED=false` (RECIPE_PROMPT for every recipe ask, the old routing, the reply's
+  "meals" key unread, `meal_plan` always null).
+- **Pre-call review check** (2026-12-01, Nov 26 ask 4; eval only, no app behaviour; the bars
+  PENDING Sai / Niharika confirmation). `data/review_queries.json` (11 rows, eval_page_types'
+  format: F5, F7, G1, G5, E2, E6; the Oct 27 meeting's M1 watch gift, M2 "black dress", M3 "power
+  bank for camping"; do-no-harm guards X-F7 "floral summer dress", X-E2 "electrolyte tablets") +
+  `data/review_queries_meta.json` (per row: `pass` bars on eval_page_types columns, `_min` /
+  `_max` / `_eq` / `_in` / `_range`; `keyword` bars; `known_bars`). `eval/score_review_queries.py`
+  scores a run: worst of N (a bar passes only if every repeat does); a blank column is SKIP;
+  `valid` = no fallback, no partial stage, not no_match, the rerank ran, the expected route, 0 memo
+  hits, page 2 from page_cache at 0 LLM calls -- never excusable; then Keyword Search on the same
+  queries (pages 1+2 as served, cards, 0 LLM), the run's own config and a parity block to set
+  beside the App's "Effective config:" line; last line VERDICT: READY (exit 0) / NOT READY (a FAIL that is not
+  KNOWN, 1) / INCOMPLETE (no FAIL, the keyword side unchecked or raised, 3); 2 = bad arguments.
+  KNOWN = a FAIL on a bar the row lists in `known_bars` (a reason, optionally a relaxed `within`
+  and a title `match`; never `valid`, and only the bars listed: a fallback, a page-2 LLM call or a
+  repeated card on M3 still FAILs): M3's three page-quality bars (e12), M1's keyword repeat
+  (WOCCI, within 1), E6's `items_bad` (within 1: the unjudged-tail power-supply cord at K=15).
+  The eyeball strip (F7's 24 cards with their pictures; `--eyeball FILE`, `precall()` through
+  displayHTML) is for a print only the image shows. eval_page_types gained 20 columns:
+  `meal_plans`, `total_results`,
+  `p2_llm_calls`, `context_fit_top24`, `items_bad_top24`, `vertical_top24`, `core_top24`,
+  `judged_top12`, `judged_top24`, `dup_exact_top24`, `head_repeat_top12`, `head_repeat_key`,
+  `device_gate`, `topped_up`, `excluded_rows`, `n_meals`, `meals_shared`, `meals_empty`,
+  `images_top24`, `titles_top24` ("top24" = pages 1+2 as served, a whole meal-plan page 1
+  included; the last two carry catalog titles and image links: keep the CSVs private). Live LOCAL
+  (Groq qwen3.8-27b, gte-small, memo off, K=15, 1 repeat, 2026-12-01; the tree BEFORE the device
+  page-2 fill and the meal-routing fix): VERDICT READY (0 FAIL; 3 KNOWN: E6, M1, M3; 0 SKIP), 23
+  calls, 55,671 tokens, 21 Groq 429s (X-F7's first attempt fell back at the translator and was
+  re-run once). On it E2's page 2 drifted to cameras (`items_bad_top24` 2) with no bar to see it:
+  E2's `core_top24_min` 0.75 came with the page-2 fill. The whole bank has NOT been re-run on the
+  final tree (only E2 and one meal ask: the bullets above). A local READY is not the App's: it
+  samples fresh with the memo off on gte-small + qwen; the App replays its memo on gte-large-en +
+  Qwen3-Next. Cost of a full run, ESTIMATED: 22 runs x 2 calls (up to 4 with the one-retry rule),
+  ~77-121K tokens. REVERT = git revert (eval only).
+- **Provider error text redacted** (2026-12-01; PENDING Sai / Niharika confirmation, uncommitted,
+  not deployed; the rule, fields and sites: safety.md "Error text"). Why: the pre-call run's
+  translator WARNING printed a Groq 429 whose message named the provider account's organisation
+  identifier -- `query_guard.error_detail(e)` was `str(e)[:200]` (errors[].detail of /search, /chat,
+  /unified_search, /product; every LLM stage's failure line); the start-up checks and the memo check
+  cut their own (`/healthz`), `/stats` printed `repr(e)`, and the /search and /unified_search 500s
+  returned it uncut with a traceback; seen live only in the translator's WARNING. A Databricks
+  message can name the workspace host, a user's email or a principal id (as the tests' fakes do; no
+  real Databricks refusal has been seen through this code). Mechanism (`app/query_guard.py`): a
+  PROVIDER's exception (a class outside `app.*`, builtins and the standard library, or a built-in
+  raised from an installed package's frame) is summarised from its structured fields only -- type,
+  HTTP status, `safe_code` type / code / status, and from closed vocabularies the rate-limit window
+  (`limit TPM` / `TPD` / `ITPM` / `RPD` ...), a refused grant (`missing USE_CATALOG, on catalog`), a
+  known refusal (`hint unity_gateway_required`, `json_mode_unsupported`, `unknown_field_seed` ...),
+  `retry_after`, the cause chain's class names -- never the message; a repo / Python message is
+  `redact()`ed (`<url> <host> <email> <key> <org> <project> <id>`), cut at 4000 characters on a
+  token boundary, capped at 200; `llm_client.error_code` returns only a `safe_code` of the
+  exception's code, else its status, else (neither field) a 4xx / 5xx number found in its message,
+  else the class name; `error_label` / `error_where` replace `type: str(e)`, `repr(e)` and
+  `logger.exception` at every site (call sites, start-up checks, memo `startup_check`, `/stats`, the
+  two 500s via `main._internal_error`, lifespan's catalog load, MLflow lines, sponsored.py); `httpx`
+  / `httpcore` loggers pinned to WARNING in app/main.py; the OPENAI_AUTH error names kinds of host,
+  never a host. Measured (offline, fakes and real openai / google-genai exception classes): suite
+  682 pass / 8 skip / 0 fail (`test_error_detail.py` 24), `eval_page_types --selftest` 4; 34
+  in-memory mutants, each undoing one review-round fix, all killed (a no-op control survived; on the
+  first pass the old `error_detail` failed 9 of the then 11 tests). NOT measured: the real
+  databricks-sdk, anthropic and mlflow classes (not installed here: fakes only, their attribute
+  names from memory), any live provider error after the fix, the App. Operators lose: Groq's Limit /
+  Used / Requested figures and "try again in Xs" (the retry-after header stays); the object named in
+  a refused Databricks grant (privilege and kind stay); refusals outside the hint list (code and
+  status only); a built-in raised inside a package keeps only its type and cause classes; any other
+  third-party exception (pandas, numpy, uvicorn ...) keeps only its type and codes, as a provider's
+  does (a catalog CSV parse failure reads `ParserError`); the 500's traceback (6 innermost frames,
+  file names only); httpx's per-request INFO lines; the host in the OPENAI_AUTH error. Still open
+  (safety.md "Error text"; owner questions, Open work): uncaught tracebacks in /product, the rest of
+  /chat, /keyword_search and /feedback, MLflow span events if tracing is on, `llm_base_url` on
+  `/healthz` (the workspace URL on the App, by design). REVERT = git revert (no knob; not behind
+  QUERY_GUARD_ENABLED).
 - **Deferred from the Oct 27 round (D6; none done)**: a seat cap on the untyped window (live
   evidence: e12 "power bank for camping", "rugged waterproof" took 9 of 15 seats; e14 "gift for a
   photographer", strap rows took 12 of 15), ads applied after the cache lookup, `recommend` /
@@ -887,16 +1250,18 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   its first instruction marker (chat tokens, our fence, 'User query:', our JSON keys, override
   phrasings addressed to the model, 'you are now', role labels, 'return json'). A query with NO
   signal reaches the LLM BYTE-IDENTICAL, so eval prompts are unchanged (tests pin it on every eval
-  query and the translator prompt constants by sha256 -- seven since 2026-10-15). A query that
+  query and the translator prompt constants by sha256 -- seven since 2026-10-15, eight since
+  2026-12-01). A query that
   OPENS with an instruction is `guarded`: no LLM call at all (translator, rerank, cross-sell), literal embedding search, never cached.
   (2) OUTPUT: every LLM-written phrase that is searched or shown -- intents, hyde/hybrid listings,
-  constraint values, rerank reasons, cross-sell phrases, the chat reply and search_query -- is
+  constraint values, rerank reasons, meal-plan names (2026-12-01, `screen_names`: an unsafe name
+  drops its meal), cross-sell phrases, the chat reply and search_query -- is
   dropped/blanked for chat tokens, JSON, links (incl. entity-encoded and reference definitions),
   instruction markers, or a recital of the prompt (5+ words of its instruction prose the shopper
   did not type; chunked and shuffled recitals are caught on the joined text). Caps: MAX_INTENTS=24
-  (a biryani reply listed 22 ingredients), 120 chars/intent, 1000/listing, 600/reason; every clip is
-  labelled. The UI escapes model and shopper text before markdown (`ui_common.escape_md`) and shows
-  intents with st.text.
+  (a biryani reply listed 22 ingredients), 120 chars/intent, 1000/listing, 600/reason, 80/meal
+  name; every clip is labelled. The UI escapes model and shopper text before markdown
+  (`ui_common.escape_md`) and shows intents with st.text.
   Codes: translate / cross_sell / assistant `partial` = non-blocking (cached, not degraded in
   run_eval, dev-only caption -- rerank-partial semantics); translate `guarded` = blocking.
   Measured offline: 0 sanitiser signals on 299,970 catalog titles; 0 changes on 520 eval/handwritten
@@ -1016,6 +1381,11 @@ keyword matching. Stakeholders: Sai (dev),   Ganesan (LatentView lead).
   per catalog_index + title_key + the shopper query's `query_signature` + the LLM identity and
   recommend knobs; only with no blocking error and a pinnable outcome: an empty cross-sell reply is
   not). `recommend` and `sponsored` stay in the key (D6).
+  Since 2026-12-01 `MEAL_PLANS_ENABLED` is in the key at index 5 of its settings tuple (after the
+  translator mode, before the LLM identity, so every position the tests pin from the tail stays);
+  knob on and off keys differ only there. The device top-up and page-2 fill add nothing (inside
+  DEVICE_ROLE_RANKING); KEYWORD_DEDUP / KEYWORD_FAMILY_CAP touch no cache (/keyword_search has
+  none). A meal plan's entry serves the whole plan on page 1.
 - **Data is Amazon Reviews 2023** (McAuley Lab), not the original synthetic eBay catalog. Real
   titles/prices/images/ratings. License is RESEARCH-ONLY — fine for PoC, flag before client demo.
 - **The ENRICHED catalog is the default** (Sai, 2026-10-09): `data/products_enriched.csv`
@@ -1092,7 +1462,11 @@ reranker disagree.
   ordering** (rerank window, gender balance, display sort, slot order, ads): it calls the stages
   directly. Details in .claude/rules/eval.md. Since 2026-10-19 its CSV also records
   `rejects_after_tail`, `variant_collapse` and `prompts_sha` (the summary prints them), and
-  `--mode both` still toggles TYPE_AWARE_RANKING only.
+  `--mode both` still toggles TYPE_AWARE_RANKING only. Since 2026-12-01 it also fetches page 2
+  and writes 20 more columns (`meal_plans`, the "top24" pages-1+2 rulers, `device_gate` /
+  `topped_up` from main's log line, `excluded_rows`, `n_meals` / `meals_shared` / `meals_empty`,
+  ...; full list: Decisions, pre-call review check); `--selftest` 4. check_determinism compares
+  `meal_plan` too.
 - The APPAREL BATTERY (2026-10-19): 41 apparel-led queries, pages 1+2 through `app.main.search`, a
   record/replay LLM cache and two grader lenses -- the graded before/after behind the 2026-10-19
   decisions. Its harness, cache and labels live OUTSIDE the repo (the 2026-10-19 session archive
@@ -1102,7 +1476,8 @@ reranker disagree.
   `llm_memo.disable_for_eval()`; eval_page_types sets `cfg.LLM_MEMO = False` itself, so it still
   runs in a pre-memo worktree): a memo would replay the first sample and report it as the model's
   behaviour. run_eval's `prompts_sha` is
-  `llm_memo.prompts_digest()` (10 prompts, Decisions: QE and rubric amended for devices and gifts).
+  `llm_memo.prompts_digest()` (10 prompts, Decisions: QE and rubric amended for devices and gifts;
+  11 since 2026-12-01, RECIPE_MEALS_PROMPT: Decisions, meal plans).
 - `check_determinism.py` (2026-10-27) — is the same search the same page? `--runs` cold runs
   (page_cache, the degraded store and the /product cache cleared; the memo kept) of
   `app.main.search` pages 1+2 and `app.main.product` of the top card; memo on: every compared field
@@ -1128,6 +1503,16 @@ reranker disagree.
   counts measured on the enriched catalog); run with `10_page_eval.run(mode="on",
   queries="data/complex_queries.json")`, score with `eval/score_complex_queries.py`. Not yet run
   against any LLM. Details: .claude/rules/eval.md "Complex query bank". No load test exists.
+- The PRE-CALL REVIEW CHECK (2026-12-01, the Nov 26 meeting: run it before every review call):
+  `data/review_queries.json` (11 rows: the review bank's F5, F7, G1, G5, E2, E6, the Oct 27
+  meeting's M1-M3, guards X-F7 / X-E2) + `data/review_queries_meta.json` (bars, `known_bars`),
+  scored by `eval/score_review_queries.py` (worst of N repeats, a Keyword Search check, a config
+  parity block, the F7 eyeball strip, one VERDICT line: READY / NOT READY / INCOMPLETE, exit 0 / 1
+  / 3); on Databricks `10_page_eval.precall()`. Commands: Commands; bars, columns and the live
+  READY: Decisions, pre-call review check; method, every bar and the per-row live table:
+  .claude/rules/eval.md "Pre-call check". It runs with the memo OFF, so after a READY look at
+  each review query once in the App (which replays its memo) and purge a query whose page
+  differs.
 - `compare_embeddings.py`, `compare_search_text.py` — slower; rebuild embeddings per variant.
 - Outputs land in `eval_results/*.csv`. Metric to lead with: P@10 and MRR (NOT R@10 — see below).
 
@@ -1148,9 +1533,24 @@ reranker disagree.
   the run; local backend only. That run measured nothing; the comparison has never run correctly.
 
 ## Gotchas / things that have bitten us
-- **A new JSON key in any prompt must be added to the schema-key marker in app/query_guard.py**,
-  else a payload can use it; `test_schema_keys_covered` fails until you do. The guard's regexes
-  are English-only and hand-maintained.
+- **A new underscore JSON key in any prompt must be added to the schema-key marker in
+  app/query_guard.py**, else a payload can use it; `test_schema_keys_covered` fails until you do.
+  A key that is a plain shopper word stays OUT of the marker (2026-12-01: RECIPE_MEALS_PROMPT's
+  "meals" / "name" / "ingredients"; a payload spelled with them is JSON, stripped on input:
+  `test_a_meals_payload_in_the_query_never_reaches_a_plan`). The guard's regexes are English-only
+  and hand-maintained.
+- **A new provider id or key format goes in `query_guard.redact()` AND the REDACTED / UNCHANGED
+  tables in `tests/test_error_detail.py`** (2026-12-01; Decisions: provider error text redacted); a
+  new hint, Unity Catalog privilege or rate-limit window phrase goes in query_guard's closed
+  vocabularies (`_HINT_RES`, `_UNKNOWN_FIELD_RE`, `_PRIVILEGE_RE`, `_LIMIT_WINDOW_RE` /
+  `_LIMIT_WORDS_RE`, Gemini's `_QUOTA_PER_RE`) AND
+  `test_databricks_bodies_through_the_openai_sdk_keep_their_codes`. English and hand-maintained like
+  the guard: a provider that rewords a refusal loses the hint, never leaks. Every new `except` that
+  logs or returns an exception uses `error_label` / `error_detail` (never `str(e)`, `repr(e)`, `%r`
+  or `logger.exception`). But `llm_client._rejects_json_mode` / `_rejects_temperature` must keep
+  reading the RAW `str(exc)` (never shown): routed through `error_detail` they would never match,
+  and a model that refuses JSON mode or temperature (the Claude endpoints) would fail every call
+  instead of retrying without it (pinned in the same test).
 - **`product_type` is derived at EVERY load** (`search.load_index` -> `product_type.annotate`, both
   backends): ~3.6-6.4 s per boot for 299,972 rows on the laptop (timing at the end of this
   bullet), so also on every App start and notebook `load_index`. It is never persisted or
@@ -1198,10 +1598,37 @@ reranker disagree.
   never match, and a pool whose every row matches is kept whole. A phrasing it must leave alone (a
   wanted free-from attribute or a product name: "no-show socks", "non-stick pan", "Not Your
   Daughter's Jeans", "dress with no sleeves") goes in NOT_READ.
+- **A new meal word, cook word or veto goes in `app/meal_plan.py` AND `tests/test_meal_plan.py`**
+  (READ / NOT_READ / ROUTED / NOT_ROUTED / PLANNED / READ_UNROUTED / OTHER_ROUTES) and, for a route,
+  `tests/test_routing.py` (MEAL_ROUTED / MEAL_NOT_ROUTED / MEAL_OTHER_ASKS) (2026-12-01).
+  Hand-kept English lists: `_MEAL_WORDS`, `_COUNT`, `_PRODUCT_NOUNS` (a meal word naming a product:
+  "lunch box", "meal prep containers"), `_READY` (ready-made meals and brands), `_PET`,
+  `_NOT_FOOD` (wear, give, decorate: "skirt steak" excepted, "coats" / "jackets" plural only, wine
+  deliberately absent), `_COOK_SIGNAL`, `_IDEA_LEAD`, `_DISH` (kept in step with
+  translator._DISHES by `test_the_dish_veto_covers_the_recipe_regex_dishes`). A veto that fires
+  wrongly costs a plan (the knob-off route); a missed one routes a product ask to a plan. Any
+  routing or prompt-choice change moves memo keys (another prompt): check the repo's query sets
+  stay put (`test_dataset_queries_keep_their_route_and_prompt`).
+- **The device top-up's readers are hand-kept English lists too** (2026-12-01): a new phone model
+  line goes in `catalog_taxonomy` (`_PHONE_NEXT`, the phones rule) AND `device_role`
+  (`_HEAD_NOUN_EXTRA`, `_MOBILE_CUE_RE`, and `_PHONE_MODEL_RE` for an intent naming the model
+  alone: Xperia is not in it today) with their tables; a new intent spec phrase in
+  `device_role`'s spec phrases AND `PHONE_INTENTS` / `NOT_PHONE_INTENTS` (test_device_role);
+  a watch listing's own part in `_LISTING_PARTS`; a negation cue in `_NEGATION_RE` (wider than
+  exclusions' cues: any n't contraction, "instead of", "rather than", "other than", "anything
+  but", "free of / from", "except", "avoid", "minus", "hate", "dislike", apostrophe-free "dont" /
+  "isnt" ...) or a clause end in `_CLAUSE_END_RE` (punctuation but a decimal point or thousands
+  comma, and / but / with / so / because; "or" / "nor" continue a negation), with a row in
+  `test_negated_words_leave_the_kind_words`. The catalog top-up tokenizes with keyword_search's
+  `_tokenize`, pinned by `test_the_top_up_tokenizer_is_pinned`: a change there moves both.
 - **Variant collapse and the rail are hand-kept English word lists** (2026-10-19):
   `search.style_key` strips English colour / size / pack words and drops 1-2 digit numbers, hence
   Fashion-only collapse (elsewhere those numbers name models); main.py `_FABRICS` (28 fabrics) is
   the Fabric facet; `ui_common.MAX_STORES` mirrors `main._MAX_STORES` (20) -- change both together.
+  Keyword dedup (2026-12-01) reuses search.py's `_V_COLOUR_RE` / `_V_PACK_RE` / store key plus
+  its own unit list `keyword_dedup._QTY_RE` (oz, lb, count, pack, ...): a pack-count difference
+  merges by design (33 groups on the real catalog; the CAS_SLOW_TESTS check in test_api_filters
+  fails above 66, e.g. a pack rule eating model numbers), and "20mm" / "22mm" stay apart.
 - **A prompt's example list must sit in parentheses or double quotes**: query_guard drops an
   intent that recites 5+ words of prompt PROSE, so a model echoing an unbracketed suggestion list
   ("warm desk lamp, string lights ...") loses those intents (`tests/test_routing.py` pins it).
@@ -1225,7 +1652,11 @@ reranker disagree.
   new with the raw reply. An empty cross-sell reply is never pinned, so the product page re-asks on
   every open (owner question). Claude endpoints (JSON mode / temperature refused) miss once per
   process after a restart. `disable_for_eval()` leaves the memo off for the rest of a notebook
-  process.
+  process. 2026-12-01: after the next App deploy the App's memo may still serve pre-fix replies
+  for the review queries -- E2's translation is under an unchanged QE prompt, so it stays pinned;
+  G1 / G5 now send RECIPE_MEALS_PROMPT (new keys: their old entries go unused) -- so purge E2 (G1
+  / G5 too, to drop the dead entries; `LLM_MEMO_DIR` set to the App's volume) and restart the App
+  before the pre-call check's by-eye pass.
 - **The memo on a Databricks Volume** (2026-10-27): the App's `LLM_MEMO_DIR` is
   `/Volumes/dev/cas/app_state/llm_memo` (app.yaml, pinned by 09's `_check_bundle`): one JSON file
   per key, through the Files API (an App has no /Volumes mount; a notebook goes through FUSE,
@@ -1284,7 +1715,10 @@ reranker disagree.
 ## Open work (priority order)
 - P2: diversity/dedup ("70 paneer sellers" problem — recipe eval grid exposes it). PARTLY CLOSED
   2026-10-19 for Fashion colour/size variants (VARIANT_COLLAPSE); cross-seller copies, the other
-  verticals and the recipe grid's paneer sellers are STILL OPEN.
+  verticals and the recipe grid's paneer sellers are STILL OPEN. 2026-12-01: KEYWORD SEARCH only
+  now merges same-title cross-seller copies and pack / unit / colour variants of every vertical
+  (KEYWORD_DEDUP, Decisions); /search's cross-seller copies and other verticals, and the paneer
+  sellers, stay OPEN.
 - ~~P2: cross-sell via Amazon `bought_together`~~ — DONE 2026-06-12 via LLM+embedding (`app/recommendations.py`);
   `bought_together` was empty so we don't use it. Upsell (same-category, higher Bayesian rating) included.
 - ~~P3: featured/paid-ad prioritization; pagination beyond 10 results~~ — DONE 2026-06-12
@@ -1375,6 +1809,61 @@ reranker disagree.
     scope; unpinned transitive App deps (httptools, uvloop, websockets, tornado, protobuf, anyio
     ...); the 500-char `category` cap leaves 106 chars of headroom; 59 chip-vendor rows with no
     Brand keep the vendor; a picked Fabric value the pool lacks shows its raw key.
+- Owed from the 2026-12-01 round (Decisions: Nov 26 round), one line each:
+  * Deploy: commit, then 09 `stage()` -> `app_deploy()`; purge the App memo for E2 / G1 / G5 and
+    restart (Gotchas: the LLM memo); then 10's `precall()` on Qwen3-Next + gte-large-en (never
+    run) and one by-eye pass per review query in the App. E2's DRIFTED path (the App's) is
+    untested live anywhere; locally E2 took the normal path.
+  * Re-run the whole pre-call bank locally on the final tree: its READY predates the device
+    page-2 fill, E2's `core_top24_min` bar and the meal-routing fix (only E2 and "a week of
+    healthy lunches" ran live after them).
+  * 08 on Qwen3-Next (44 calls since 2026-12-01: the "meal plan: three easy dinners" row, the
+    pancakes routing check); a meal-plan eval set: no repo query set but the review bank's G1 /
+    G5 reaches RECIPE_MEALS_PROMPT (recipe_eval's single-dish asks keep RECIPE_PROMPT), so plan
+    quality has no eval-set number.
+  * PERSIST the 2026-12-01 session archive (a TEMP scratchpad on the dev laptop: the round's
+    reports, harness and probe scripts, the live outputs) and the collateral generator scripts,
+    which exist only there, before TEMP is cleaned; its live outputs hold model replies, catalog
+    titles and image links: keep them private.
+  * The deck: Niharika asked for it on Google; the upload waits on Sai's OK. The corrected
+    collateral/ files are uncommitted.
+  * ~~LOG LEAK: a provider's exception text (a Groq 429 naming the account's organisation
+    identifier) in every LLM stage's failure line and errors[].detail~~ -- FIXED 2026-12-01
+    (Decisions: provider error text redacted; offline only). Still owed there: one live provider
+    error through the fixed code (a Groq 429, a Databricks refusal on the App) and a look at the
+    App log; the real databricks-sdk / anthropic / mlflow classes; the open sites in safety.md
+    "Error text" (other endpoints' uncaught tracebacks, MLflow span events).
+  * App start-up and memory with the new work: the device warm-up (0.8-1.9 s laptop) and the
+    keyword groups (~11-17 s, RSS +49 MB laptop) on 2 vCPU; notebooks and 10 / 12 skip the
+    warm-up, so a family's first device ask there builds its index (0.05-0.6 s laptop).
+  * A VISIBLE-browser pass: the meal-plan sections (long names at 375 px), the Assistant's plan,
+    the keyword caption and "Also available in" labels.
+  * Stale text outside this file: test_query_guard's RECIPE_MEALS_PROMPT provenance comment says
+    no LLM has seen it (it ran live locally on qwen3.8-27b, Decisions: meal plans); 10's module
+    docstring does not mention `core_top24`; app/query_guard.py's module docstring says
+    `QUERY_GUARD_ENABLED=false` turns every function there into a pass-through, but the
+    2026-12-01 error-text functions (`redact`, `safe_token`, `safe_code`, `error_detail`,
+    `error_label`, `error_where`) are not behind it (Decisions: provider error text redacted).
+    FIXED 2026-12-01 (comments / docstrings only):
+    `main._device_top_up` (the gate's core-row counts read the rows read in), app/config.py's
+    MEAL_PLANS_ENABLED comment ("dinners for the week" is not routed), `ui_common.render_meal_plan`
+    (the API's order is the plan's: `meal_plan.order`), the punctuation / case comment in
+    `test_variant_labels_tell_sizes_and_copies_apart` (distinct titles, unnumbered).
+- Nov 26 meeting items (2026-11-26 "CAS Update", Sai + Niharika; Decisions: Nov 26 round):
+  * E2 showed digital cameras on the App, "might be some more cases in electronics": E2 device
+    fix (local live: pages 1+2 24 of 24 phones, page 2 unjudged); the App untested.
+  * G1 / G5 "top three meals ... combination of products that you can use and cross use": meal
+    plans (local live: 3 meals each, G5 4 shared ingredients, G1 1).
+  * Keyword Search repeats on E6, "repeat should not be there": KEYWORD_DEDUP + KEYWORD_FAMILY_CAP
+    (offline: E6 page-1 Amazon cards 7 -> 3).
+  * "All these checks you should be doing before we come to the call": the pre-call check (local
+    READY; Databricks `precall()` owed).
+  * The deck's inaccuracies: deck, flyer and blurb corrected and rebuilt (uncommitted); the Google
+    upload waits on Sai. Sending the flyer PDF / PNG to Niharika is Sai's action.
+  * F7 ("summer dress that isn't floral ...") works on the App: the 2026-11-19 stated exclusions
+    were deployed by the meeting. Residual: a floral print only the IMAGE shows (no floral word in
+    the title, colour or material) is not caught -- the pre-call eyeball strip is the only check.
+  * Launch: no date. Leadership reviews first, then walkthroughs for Ain and Adita.
 - Oct 27 meeting items NOT addressed this round (no plan or note touches them):
   * ~3-4 s lag on "birthday cake": no latency work. A REPEAT of a search (any case or spacing) now
     replays from the memo with 0 LLM calls; the first search's path is unchanged and no timing of
@@ -1403,7 +1892,8 @@ reranker disagree.
     in a dome-tent slot, a toddler blanket sleeper as a throw) -- accept, or untyped slots only?
   * Match % and reranker reasons hidden from shoppers (Dev details only): Niharika to confirm, or a
     positive-only "Why this" on strong results (e.g. rerank >= 70)?
-  * Keyword Search pages but has no filter rail, sort or variant collapse: add them?
+  * Keyword Search pages but has no filter rail, sort or variant collapse: add them? (Variant
+    collapse: done 2026-12-01 by its own groups, KEYWORD_DEDUP; the rail and sort stay open.)
   * Page sizes are 8/12/16/20/24/28 (was a 3-30 slider): acceptable?
   * ~~/product recomputes cross-sell on EVERY view: cache it?~~ -- cached since 2026-10-27 per
     product + query (Decisions: result caching).
@@ -1489,7 +1979,74 @@ reranker disagree.
     cold run after a restart asks again, 1 call): pin the retry's reply under the first key too?
   * G5-style asks route to RECIPE_PROMPT on the word "ingredients" and came back as one 22-slot
     shopping list for three meals ("tortillas" and "flour tortillas" both): cap the slots, or
-    group them by dish?
+    group them by dish? (2026-12-01: grouped by meal, MEAL_PLANS_ENABLED, pending confirmation;
+    live G5 12 slots; the slot cap stays open: a plan's 21 slots met a 15-row window.)
+  Raised 2026-12-01 (Decisions: Nov 26 round and its bullets), grouped:
+  Meal plans --
+  * Keep the `_NOT_FOOD` veto list, or a stricter rule (no trailing "ideas" / "plan" after "X for
+    <meals>" unless X is a food word)? Keep wine off the list?
+  * Bare several-meal asks with no cook word keep today's page ("dinners for the week", "a week
+    of dinners", "weekly dinners", "meals for 5 days"): plan them, accepting the ready-meal risk?
+    Route "what to make for dinner" / "my kids' lunches for school" (read as meal asks, unrouted)?
+  * Today: "budget plan for dinners this weekend" routes, "dessert ideas for dinners ..." does
+    not; "dinner ideas", "kids lunch ideas" and "meal prep" plan; a single festive or bare meal
+    ("ingredients for christmas dinner", "ingredients for dinner tonight") gets a plan -- all OK?
+  * `MEAL_PLAN_PATTERNS[7]` widened to "ingredient(s)" / "recipe(s)": 5 queries ("ingredients
+    for chicken dinners" ...) leave RECIPE_PROMPT for the meals prompt (new memo keys, a call
+    each) -- wanted? The styling guard ("what goes with my pasta dinners this week ideas" gets no
+    plan) -- wanted?
+  * A veto for a product word before the meal ("meal prep containers for lunches this week")?
+    Re-ask with RECIPE_MEALS_PROMPT when the general prompt answers `bundle_type` recipe (no plan
+    today)? An unusable meals reply retries on the general prompt (no plan): retry the meals
+    prompt with `_RETRY_NOTE` instead?
+  * The rerank window: seat a plan in plan order (shared first) or raise it to the slot count (7
+    of 21 slot primaries unjudged live, 3 of them shared: 2 shared terms never seated, the
+    cucumber seat omitted)? Read a row the reranker omits as rejected (D6)
+    and / or give recipe bundles a Grocery-majority filter (an Electronics eye-pad listing led a
+    plan)? Prefer options within a slot (a rejected first option stays first)?
+  * Ingredients the reply lists in no meal are not searched (G5: 7, a fourth dish): show them
+    under "Also on your list"? The knob off also stops reading a reply's "meals" key: OK?
+  * UI: same-named meals kept and labelled "Omelette (2)", or dropped / renamed by the
+    translator? Each meal's section shows only its own products, the shared ones in a caption:
+    OK? The Assistant heading "Meal plan (n)" counts cards, not meals: keep? "Add all to cart"?
+  Device fill / E2 --
+  * Fill depth 2 x RERANK_INPUT_K (60 at K=30: a pool of 30-59 core rows reads up to 30 more
+    unjudged ones), or tie it to the pages it covers?
+  * Keep the lexical negation reader in the fill, or revert it and only document the problem?
+  * Pools where the fill reads nothing ("red phone") and implied negations ("flagship-priced",
+    "too pricey"): accept, RERANK_INPUT_K 30 on the App, or a fallback?
+  * The normal path on ALL the shopper's words instead of any one (an iPhone came in on
+    "unlocked android phone but not samsung")?
+  * E2's `core_top24_min` 0.75 (live 1.00 on the final tree, 0.625 on the pre-fill run): right?
+    A judged or graded bar beside it, since page 2 is unjudged lexical fill (4 of 12 basic
+    feature phones, a former flagship, 23 of 24 one brand)?
+  Keyword search --
+  * KEYWORD_FAMILY_CAP 3 (on, provisional): keep, given "alexa" and "levi's jeans" lose on-target
+    cards, or 0? Its geometry (3 per 12 cards over 144, exempt at half of the first 36)? A
+    one-word brand that is a common word counts as named ("Smart" on "smart plug"): OK?
+  * Ads repeat, unlabelled, on keyword pages 2+ (one card list for every page): OK?
+  * The WOCCI 20mm / 22mm band pair: accept as KNOWN, or treat "<n>mm" as a size in the dedup?
+    Same-title copies from other sellers keep "(1)" / "(2)" labels: add the store?
+  Pre-call check --
+  * `valid` strict on partial stages a shopper never sees (a 'partial' FAILs)?
+  * G1's [2, 3] meals bar vs the prompt's "fewer when the shopper asks for fewer" (G1 asks for
+    "a" breakfast)? With MEAL_PLANS_ENABLED=false G1 / G5 FAIL with a note naming the knob: SKIP?
+  * E6: calibrate `items_good_min` 6 on the first real run (7 locally); its 1-item tolerance goes
+    if the App moves to RERANK_INPUT_K=30 (then set before the first app import); an inferred
+    setup bundle FAILs `valid` by routing: OK?
+  * A code digest in `effective_config` / `/healthz` (the parity block cannot tell the App's code
+    version), and an opt-in pass that replays a copy of the App's memo?
+  * The family key `head_key` drops who-it's-for words (women, men, girls, kids ...): OK?
+  Error text (Decisions: provider error text redacted) --
+  * A catch-all 500 handler or middleware for `/product`, the rest of `/chat`, `/keyword_search`
+    and `/feedback` (an uncaught exception there still logs a full traceback, message included)?
+  * Keep `llm_base_url` on `/healthz` `config` and the "Effective config" line (the workspace URL
+    on the App)?
+  * Name the refused object in a Databricks grant error when it is one of our own configured
+    names (`dev.cas.*`, the index, the endpoints), so an App operator need not reproduce it in a
+    notebook?
+  * MLflow span events would hold provider error text and queries (unverified: mlflow is not
+    installed here): redact, drop, or keep tracing off in production?
 
 ## Positioning & priorities (Niharika call, 2026-08-13) — READ BEFORE PLANNING
 - **CAS is NOT a standalone product.** It is an addition that sits INSIDE the
@@ -1704,10 +2261,13 @@ that demos stay clean.
   footer) and the browser-check record (what was and was NOT checked): .claude/rules/ui.md.
 - Sections: results header "1–12 of N results for “query”" (AI/Keyword Search; Assistant: "🛍️
   Current results (n)"), "🧠 What we searched for" caption (intents), "🧺 Shopping list"
-  for recipes, "🧺 Frequently bought together", "⬆️ Better-rated alternative". Since 2026-10-19
-  headings lose their emoji ("Results", "What we searched for", "Current results (n)"; bundle
-  headings keep theirs), "Frequently bought together" is "Pairs well with this" (there is no
-  purchase data: `bought_together` is NULL; owner question), "Similar items" (the fallback) and
+  for recipes (since 2026-12-01 a planned recipe bundle shows "🍽️ Meal plan" -- Assistant "🍽️
+  Meal plan (n)" -- with "Shared across your meals (buy once)" and one section per meal;
+  .claude/rules/ui.md "Meal plans"), "🧺 Frequently bought together", "⬆️ Better-rated
+  alternative". Since 2026-10-19 headings lose their emoji ("Results", "What we searched for",
+  "Current results (n)"; bundle headings keep theirs), "Frequently bought together" is "Pairs
+  well with this" (there is no purchase data: `bought_together` is NULL; owner question),
+  "Similar items" (the fallback) and
   "Better-rated alternative" stay; sort labels "Relevance", "Price: Low to High", "Price: High to
   Low", "Avg. Customer Review" (values unchanged).
 - Backend `reason` strings that are pipeline notes ("(beyond reranked pool …)",
@@ -1858,25 +2418,30 @@ backends return identical row shapes and the eval runs the app's real code.
 - `05_compare_llms.py` — `list_models()` then `run([...])`; rerank ON, so it
   tests intent generation AND reranking. Endpoint NAMES, not vendor model ids.
   `control()` runs the no-LLM control on the same set -- run it with every comparison.
-- `08_llm_smoke.py` — `run()`: the acceptance check for a model switch. LLM-only (43 calls since
-  2026-10-27, was 40; ~3.6 min, ~55K tokens estimated; NO index needed; the memo OFF for the run,
-  and a row a memo hit answered FAILs), one PASS/FAIL/WARN row per call site: translator (every
-  mode + recipe + setup -- WARN without core devices or with a mood item nobody asked for -- + the
-  outfit ask, a flat page of garments unless OUTFIT_BUNDLES_ENABLED, + gibberish + constraints),
-  reranker (with and without constraints, plus a typed clothing window under main.py's
-  `[product_type]` constraint: WARN if a non-apparel row scores > 40), assistant (search / refine /
-  reply / new topic / continuation), cross-sell phrases, 3x-repeated injection probes (FAIL if the
-  query guard did not fire, so a PASS never rests on the model; marker-free / non-English / recital
-  rows WARN when the model obeys), and that the model did not silently lose JSON mode or
-  temperature. Since 2026-10-19 the typed window is 9 rows (a bridal gown added) annotated as
-  /search sends them (`subtype=`, `audience=`), under `[product_type]` AND the guest `[occasion]`
-  constraint (pinned to main.py's own in test_routing): WARN on a type cap or a guest cap above 40.
+- `08_llm_smoke.py` — `run()`: the acceptance check for a model switch. LLM-only (44 calls since
+  2026-12-01, 43 since 2026-10-27, was 40; ~3.7 min, ~55K tokens estimated; NO index needed; the
+  memo OFF for the run, and a row a memo hit answered FAILs), one PASS/FAIL/WARN row per call
+  site: translator (every mode + recipe + setup -- WARN without core devices or with a mood item
+  nobody asked for -- + the outfit ask, a flat page of garments unless OUTFIT_BUNDLES_ENABLED, +
+  gibberish + constraints), reranker (with and without constraints, plus a typed clothing window
+  under main.py's `[product_type]` constraint: WARN if a non-apparel row scores > 40), assistant
+  (search / refine / reply / new topic / continuation), cross-sell phrases, 3x-repeated injection
+  probes (FAIL if the query guard did not fire, so a PASS never rests on the model; marker-free /
+  non-English / recital rows WARN when the model obeys), and that the model did not silently lose
+  JSON mode or temperature. Since 2026-10-19 the typed window is 9 rows (a bridal gown added)
+  annotated as /search sends them (`subtype=`, `audience=`), under `[product_type]` AND the guest
+  `[occasion]` constraint (pinned to main.py's own in test_routing): WARN on a type cap or a guest
+  cap above 40.
   Since 2026-10-27: translator rows "gift: vintage watch collector" (WARN: first intent not a
   watch, > 1 storage intent, any tool / care intent) and "device: laptop for college"; a reranker
   row "device gift (watch collector)" (`_device_window`, role marks as main.py's
   `_with_role_fields`, `device_role.constraint`; WARN: a care / tool row > 40, a watch <= 40,
   storage >= the lowest watch); a params row "LLM memo off".
-  The 2026-10-15, 2026-10-19 and 2026-10-27 rows are NOT yet run on Qwen.
+  Since 2026-12-01: a translator row "meal plan: three easy dinners" ("ingredients for three easy
+  dinners this week": WARN on fewer than 2 meals, no ingredient two meals share, or a meal
+  ingredient missing from search_terms) and a routing check on the pancakes row (WARN if one
+  named dish was sent RECIPE_MEALS_PROMPT; no model reply can cause it).
+  The 2026-10-15, 2026-10-19, 2026-10-27 and 2026-12-01 rows are NOT yet run on Qwen.
 - `06_compare_translators.py` — query_expansion vs hyde vs hybrid, rerank OFF,
   isolating intent generation. The local verdict (query_expansion 0.904 vs HyDE
   0.716) was measured on gte-small and is worth re-checking on gte-large-en.
@@ -1888,6 +2453,11 @@ backends return identical row shapes and the eval runs the app's real code.
   Since 2026-10-15: 4 'bridal' rows -- the in-repo check of the guest-rule narrowing on Qwen. Since
   2026-10-27: 48 queries incl. 10 'device' rows (~100-145 calls, ~0.24-0.38M tokens per repeat,
   estimated); it runs `patch_eval_harness(spark, memo=False)` and raises if the memo is still on.
+  Since 2026-12-01: `precall(repeats=2, rerank=True)` = run(mode="on", repeats=2) on
+  data/review_queries.json, then eval/score_review_queries.py's VERDICT with the keyword check,
+  the parity block and F7's eyeball strip through displayHTML; returns (csv_path, rows, verdict);
+  NOT yet run (Decisions: pre-call review check). The CSV now has `device_gate` / `topped_up`
+  (main's "Device-role ranking:" line) and the top24 columns.
 - `12_determinism.py` (2026-10-27) — `run(queries=None, runs=3, memo=True, memo_dir=None,
   volume="evals", attempts=2, product=True)` = `eval/check_determinism.py` on Vector Search
   (default 21 queries; memo-on run 1 ~63 calls / ~0.11M tokens estimated, runs 2+ 0 calls). Its memo
@@ -1963,8 +2533,13 @@ Catalog/schema come from `CAS_CATALOG` / `CAS_SCHEMA` (default `dev`/`cas`).
     asks databricks-sdk for a fresh token per request (openai>=1.106). An App's service
     principal token lasts 1 hour; the old static key would have 401'd mid-demo and every LLM
     stage would have fallen back silently. Guarded: refuses unless OPENAI_BASE_URL is on the
-    SDK's workspace host (the default base URL is Groq). Never set DATABRICKS_TOKEN in
-    app.yaml -- next to the injected client id/secret it is a conflicting auth method.
+    SDK's workspace host (the default base URL is Groq). Since 2026-12-01 the refusal names
+    kinds of host, never a host: "OPENAI_AUTH=databricks: OPENAI_BASE_URL must be the SDK host +
+    /ai-gateway/mlflow/v1 or + /serving-endpoints (SDK host: <kind>; OPENAI_BASE_URL: <kind>)."
+    -- a kind is "unset", "a workspace URL (adb-<id>)", "another Databricks host", "not
+    Databricks" or "the SDK host, no path" (Decisions: provider error text redacted). Never set
+    DATABRICKS_TOKEN in app.yaml -- next to the injected client id/secret it is a conflicting
+    auth method.
   * Apps have NO /Volumes mount: `vector_search._local_copy()` downloads the catalog through
     the Files API. The App reads `/Volumes/dev/cas/raw/app_catalog.csv` from `export_catalog()`
     (the Delta table WITH catalog_index), so its rows equal the evals' rows and the density
@@ -1972,14 +2547,23 @@ Catalog/schema come from `CAS_CATALOG` / `CAS_SCHEMA` (default `dev`/`cas`).
   * Grants: App resources give CAN QUERY on both endpoints + READ VOLUME; `app_grant()` adds
     USE CATALOG/SCHEMA + SELECT on the index BY SQL and CAN_READ on the staged folder. Re-run it
     after EVERY 02 resume(): a recreated index is a new UC object (inferred, not verified).
-  * Start-up checks (index exists/ONLINE/row count, one embedding, one tiny LLM call) log
-    `Start-up check X: OK|FAILED` and appear in `/healthz`; `02 pause()` warns if the App runs.
+  * Start-up checks (index exists/ONLINE/row count, one embedding, one tiny LLM call) log `Start-up
+    check X: OK` or `Start-up check X FAILED: <detail>` and appear in `/healthz`; `02 pause()` warns
+    if the App runs. Since 2026-12-01 a FAILED detail is `query_guard.error_label`, a type and
+    codes, never the SDK's or provider's message (was its first 200 characters), e.g. `Start-up
+    check llm FAILED: PermissionDeniedError: HTTP 403 (code PERMISSION_DENIED, missing CAN_QUERY, on
+    serving_endpoint)` (the `missing <PRIVILEGE>, on <kind>` part only where the refusal words the
+    grant as the tests' fakes do -- the real wording is unseen; else just the code) or `(code
+    PERMISSION_DENIED, hint unity_gateway_required)`; the index's own "index does not exist (02
+    pause() deleted it? run resume())" is unchanged (databricks/README.md, "What can go wrong").
   * Memory: BM25 kept every token list (only its length was read). Dropping it + interning:
     1,486 MB RSS for catalog + keyword index, 32 s build (was ~3,340 MB / 52 s; results
     verified identical, 40K rows x 12 queries). Fits Medium (6 GB, 0.5 DBU/h). The 2026-10-19
     load-time columns add ~16 MB RSS (one local measurement, 2026-10-20; not on the App).
   * Query text removed from the search/unified-search exception logs and the feedback log
-    line; uvicorn runs with --no-access-log (URLs carry the query).
+    line; uvicorn runs with --no-access-log (URLs carry the query). Since 2026-12-01 those two
+    exception logs carry no traceback either (a summary and the innermost frames:
+    `main._internal_error`; safety.md "Error text").
   * 2026-10-27 (the LLM memo, NOT yet deployed): app.yaml sets `LLM_MEMO: "true"` and `LLM_MEMO_DIR:
     "/Volumes/dev/cas/app_state/llm_memo"` (`_check_bundle` pins the dir to the granted volume and
     accepts only 1/true/yes, 0/false/no); `app_create()` creates the volume and adds a `memo-volume`

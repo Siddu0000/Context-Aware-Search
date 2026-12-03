@@ -272,8 +272,9 @@ _UNSET = object()
 
 def run(query, rows, hits, *, shape, intents, bundle_type=None, constraints=(), scores=None,
         typed=True, rerank=True, smap=None, top_k=12, requested=_UNSET, clear=True,
-        recommend=False, knob_values=None, sort="relevance"):
-    """One main.search() call over the fakes; every endpoint parameter explicit."""
+        recommend=False, knob_values=None, sort="relevance", meals=None):
+    """One main.search() call over the fakes; every endpoint parameter explicit. meals: the
+    translator's meal plan (2026-12-01), returned as its "meals" key when given."""
     fake_rerank = FakeRerank(scores)
     searches, translated, recs = [], [], []
     real_search = S.search_products
@@ -284,9 +285,12 @@ def run(query, rows, hits, *, shape, intents, bundle_type=None, constraints=(), 
 
     def understand_query(q, mode=None, errors=None):
         translated.append(q)
-        return {"intents": list(intents), "bundle_type": bundle_type,
-                "constraints": [dict(c) for c in constraints],
-                "is_recipe": bundle_type == "recipe", "query": q}
+        out = {"intents": list(intents), "bundle_type": bundle_type,
+               "constraints": [dict(c) for c in constraints],
+               "is_recipe": bundle_type == "recipe", "query": q}
+        if meals is not None:
+            out["meals"] = [dict(m, ingredients=list(m["ingredients"])) for m in meals]
+        return out
 
     def build_recommendations(q, results, page=1):
         recs.append([r["Product_title"].casefold() for r in results])
@@ -1979,6 +1983,24 @@ def test_an_untyped_row_in_the_raw_head_competes_in_the_first_tier():
     assert main._type_rank(cands[5], footwear) == 1
 
 
+def test_only_retrieved_rows_make_the_raw_head():
+    """`retrieved` (2026-12-01 review): in a pool shorter than RERANK_INPUT_K a device
+    top-up's catalog rows sit inside the first RERANK_INPUT_K, but only the rows retrieval
+    gave make the raw head -- an untyped row read from the catalog (15 core watches are
+    untyped Fashion rows) does not compete in the first tier."""
+    intent = "running shoes for flat feet"
+    cands = [_attr(f"Running Sandal {i}", "footwear", intent) for i in range(5)]   # retrieved
+    cands += [_attr("Brooks Glycerin 15", "unknown", intent),                     # read in
+              _attr("Running Sandal 5", "footwear", intent)]
+    footwear = frozenset({"footwear"})
+    with knobs():
+        everyone = _titles(main._flat_window(cands, footwear, [intent], interleave=False))
+        retrieved = _titles(main._flat_window(cands, footwear, [intent], interleave=False,
+                                              retrieved=5))
+    assert everyone.index("Brooks Glycerin 15") == 5, everyone      # counted: in place
+    assert retrieved.index("Brooks Glycerin 15") == 6, retrieved    # not raw: tier 1
+
+
 def test_off_type_intents_keep_no_window_seats():
     """'funeral attire for men' (synthesis P4): the 'black leather dress shoes' intent's
     rows typed apparel (a biker jacket, belts read as dress) took 5 of 15 seats."""
@@ -2465,7 +2487,11 @@ def test_device_ask_does_nothing_where_it_cannot_act():
         ("laptop for college",
          [row(t, vertical="Electronics") for t in laptops + sleeves] + [row(t) for t in totes],
          {"laptop tote": totes + laptops + sleeves[:2]}, ["laptop tote"], None, "minority_pool"),
-        ("laptop for college", [row(t, vertical="Electronics") for t in sleeves],
+        # 2026-12-01 review: the served catalog holds a laptop for "college" that retrieval
+        # did not find -- the normal path's catalog top-up needs a core row in what
+        # retrieval found, so the ask still drops (no_core_rows), nothing is read in
+        ("laptop for college", [row(t, vertical="Electronics") for t in sleeves + [
+            "Lenovo IdeaPad 3 Laptop for College Students 15.6 inch Intel Core i5 8GB RAM"]],
          {"laptop sleeve": sleeves}, ["laptop sleeve"], None, "no_core_rows"),
         (setup_query, setup_rows, setup_hits, list(setup_hits), "setup", None),
         (BEACH_QUERY, BEACH_ROWS, BEACH_HITS, BEACH_INTENTS, None, None),
@@ -2926,50 +2952,728 @@ def test_drifted_device_pool_with_core_rows_is_acted_on():
         assert not set(off.rerank.calls[0]["window"]) & _PHONES     # before: none judged
         assert dr.constraint(ask) in on.rerank.calls[0]["constraints"]
         assert run.last_entries[0]["device"] is None                 # (the knob-off run's)
-        assert len(on.searches) == len(off.searches)                 # supply was there
-        assert any("drifted_pool" in m for m in logs) and not any(
-            "smartphone" in m or "phone" in m.split("(")[-1] for m in logs), logs
+        assert len(on.searches) == len(off.searches)                 # no extra retrieval
+        assert any("acted (path=drifted, core_pool=3, topped_up=0, core_window=3)" in m
+                   for m in logs), logs
+        assert not any("smartphone" in m or "phone" in m.split("(")[-1] for m in logs), logs
 
 
 def test_drifted_device_pool_without_core_rows_is_topped_up():
-    """One phone behind 16 camera batteries: one more retrieval of the device itself
-    (device_role.FAMILY_QUERY) joins the pool, then the gate acts on it."""
+    """One phone behind 16 camera batteries: the catalog's other phones join the pool
+    (device_catalog, 2026-12-01: no retrieval call), then the gate acts on it."""
     ask = dr.DeviceAsk("phone", False, False)
-    hits = {DRIFT_INTENTS[0]: CAMERA_BATTERIES + PHONES[:1],
-            dr.FAMILY_QUERY["phone"]: PHONES[1:]}
+    hits = {DRIFT_INTENTS[0]: CAMERA_BATTERIES + PHONES[:1]}
     for shape in SHAPES:
         rows = _electronics(CAMERA_BATTERIES + PHONES)
         with captured_logs("app.main") as logs:
             on = run(DRIFT_QUERY, rows, hits, shape=shape, intents=DRIFT_INTENTS)
         off = run(DRIFT_QUERY, rows, hits, shape=shape, intents=DRIFT_INTENTS,
                   knob_values={"DEVICE_ROLE_RANKING": False})
-        assert len(on.searches) == len(off.searches) + 1             # the top-up
+        assert len(on.searches) == len(off.searches)                 # read, not retrieved
         assert set(on.rerank.calls[0]["window"][:4]) == _PHONES, on.rerank.calls[0]["window"]
         assert dr.constraint(ask) in on.rerank.calls[0]["constraints"]
-        assert any("topped up with 3 rows" in m for m in logs), logs
+        assert any("acted (path=drifted, core_pool=1, topped_up=3, core_window=4)" in m
+                   for m in logs), logs
         # without the knob nothing moves: one phone, deep, unjudged
         assert set(off.rerank.calls[0]["window"]) & _PHONES == set()
 
 
+@contextlib.contextmanager
+def _catalog_reads():
+    """Records every device_catalog.core_rows call (main.py's catalog top-up)."""
+    from app import device_catalog
+    calls, real = [], device_catalog.core_rows
+
+    def recording(family, *args, **kwargs):
+        calls.append(family)
+        return real(family, *args, **kwargs)
+
+    with patched(device_catalog, {"core_rows": recording}):
+        yield calls
+
+
 def test_a_lexical_collision_is_never_topped_up_or_acted_on():
-    """"dishwasher tablets": its intents read as tablet asks too, but its head is Grocery,
-    never an Electronics drift -- no extra search, the knob-off page."""
-    query, intents = "dishwasher tablets", ["dishwasher detergent tablets"]
-    detergent = [f"Finish Powerball Dishwasher Detergent Tablets Pack {i}" for i in range(16)]
+    """"dishwasher tablets" and "electrolyte tablets": their intents read as tablet asks
+    too, but their head is Grocery, never an Electronics drift -- the catalog's real
+    tablets are never read in, nothing acts, the knob-off page."""
     tablets = ["Samsung Galaxy Tab A 10.1 Android Tablet 32GB", "Fire HD 8 Tablet 32 GB Black"]
-    rows = [row(t, vertical="Grocery") for t in detergent] + _electronics(tablets)
-    hits = {intents[0]: detergent, dr.FAMILY_QUERY["tablet"]: tablets}
-    assert dr.requested_device(query) == dr.DeviceAsk("tablet", False, False)
+    cases = [("dishwasher tablets", ["dishwasher detergent tablets"],
+              [f"Finish Powerball Dishwasher Detergent Tablets Pack {i}" for i in range(16)]),
+             ("electrolyte tablets", ["electrolyte tablets", "hydration electrolyte tablets"],
+              [f"Nuun Sport Electrolyte Drink Tablets Citrus Tube {i}" for i in range(16)])]
+    for query, intents, grocery in cases:
+        rows = [row(t, vertical="Grocery") for t in grocery] + _electronics(tablets)
+        hits = {intents[0]: grocery}
+        assert dr.requested_device(query) == dr.DeviceAsk("tablet", False, False)
+        assert all(dr.names_device_intent(t, "tablet") for t in intents)   # the collision
+        for shape in SHAPES:
+            with _catalog_reads() as reads, captured_logs("app.main") as logs:
+                on = run(query, rows, hits, shape=shape, intents=intents)
+            assert run.last_entries[0]["device"] is None and reads == [], (query, reads)
+            off = run(query, rows, hits, shape=shape, intents=intents,
+                      knob_values={"DEVICE_ROLE_RANKING": False})
+            assert len(on.searches) == len(off.searches)
+            assert on.rerank.calls[0]["window"] == off.rerank.calls[0]["window"]
+            assert on.rerank.calls[0]["constraints"] == off.rerank.calls[0]["constraints"]
+            assert not set(on.titles) & {t.casefold() for t in tablets}
+            assert any("dropped (minority_pool, core_pool=0, read_in=0)" in m
+                       for m in logs), logs
+
+
+def test_an_uncategorized_electronics_head_is_no_drift():
+    """gte-small's real "dishwasher tablets" head (2026-12-01): 9 of 15 rows filed under
+    Electronics, most of them kitchen odds catalog_taxonomy gives no category (a dishwasher
+    control panel, silicone lids, a mug). Counting every Electronics row called that a
+    drift and seated tablet computers; only rows the taxonomy files under a category count,
+    so nothing is read in and nothing acts."""
+    tablets = ["Samsung Galaxy Tab A 10.1 Android Tablet 32GB", "Fire HD 8 Tablet 32 GB Black"]
+    odds = ([f"LG AGL75172606 Genuine OEM Control Panel Assembly for LG Dishwasher {i}"
+             for i in range(4)]
+            + [f"Haixun Set of 6 Silicone Lids Fits various sizes of cups {i}" for i in range(3)]
+            + [f"NAA Heritage Mug Style {i}" for i in range(3)])
+    grocery = [f"Finish Powerball Dishwasher Detergent Tablets Pack {i}" for i in range(6)]
+    query, intents = "dishwasher tablets", ["dishwasher detergent tablets"]
+    rows = _electronics(odds) + [row(t, vertical="Grocery") for t in grocery] \
+        + _electronics(tablets)
+    hits = {intents[0]: odds[:5] + grocery + odds[5:]}
     for shape in SHAPES:
-        on = run(query, rows, hits, shape=shape, intents=intents)
-        assert run.last_entries[0]["device"] is None
+        head = as_rows(rows, shape)[:15]
+        assert all(r["item_category"] in (None, "unknown") for r in head[:10] if
+                   r["bsns_vrtcl_name"] == "Electronics")   # Electronics, no category
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(query, rows, hits, shape=shape, intents=intents)
+        assert run.last_entries[0]["device"] is None and reads == [], reads
         off = run(query, rows, hits, shape=shape, intents=intents,
                   knob_values={"DEVICE_ROLE_RANKING": False})
-        assert len(on.searches) == len(off.searches)
         assert on.rerank.calls[0]["window"] == off.rerank.calls[0]["window"]
-        assert on.rerank.calls[0]["constraints"] == off.rerank.calls[0]["constraints"]
         assert not set(on.titles) & {t.casefold() for t in tablets}
+        assert any("dropped (minority_pool, core_pool=0, read_in=0)" in m
+                   for m in logs), logs
 
+
+# 2026-12-01 (the 2026-11-26 review: E2 still showed digital cameras on the App). A
+# camera-led head -- other-family DEVICES, left out of the share, so the family "leads"
+# nothing -- with LISTING-style intents the strict reader took for camera and battery asks.
+# The catalog holds 20 phones; retrieval found none of them.
+CAMERAS = [f"Canon PowerShot SX620 HS Digital Camera 20.2MP Optical Zoom Kit {i}"
+           for i in range(18)]
+CATALOG_PHONES = [f"Motorola Moto G{i} Unlocked Android Smartphone 64GB" for i in range(20)]
+LISTING_INTENTS = ["unlocked smartphone 48MP camera", "smartphone, great camera, long battery",
+                   "Samsung Galaxy A54 unlocked"]
+PHONE_CASES = [f"Shockproof Phone Case Cover for Galaxy A10 Style {i}" for i in range(12)]
+
+
+def _scores_for(titles, best):
+    return {t: best - i for i, t in enumerate(titles)}
+
+
+def test_a_camera_led_drift_with_listing_intents_is_topped_up_from_the_catalog():
+    ask = dr.DeviceAsk("phone", False, False)
+    assert dr.requested_device(DRIFT_QUERY) == ask
+    rows = _electronics(CAMERAS + CATALOG_PHONES)
+    hits = {LISTING_INTENTS[0]: CAMERAS}
+    scores = {**_scores_for(CATALOG_PHONES, 90), **{t: 30 for t in CAMERAS}}
+    phones = {t.casefold() for t in CATALOG_PHONES}
+    for shape in SHAPES:
+        head = as_rows(rows, shape)
+        assert sum(dr.is_core(r, "phone") for r in head) == 20     # the fixture's supply
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS,
+                     scores=scores)
+        window = on.rerank.calls[0]["window"]
+        # the 15 seats are phones from the catalog; the reranker gets the device text
+        assert set(window) <= phones and len(window) == 15, window
+        assert reads == ["phone"] and len(on.searches) == 1
+        assert dr.constraint(ask) in on.rerank.calls[0]["constraints"]
+        assert run.last_entries[0]["device"] == ask
+        # page 1 leads with phones: 12 of 12
+        assert set(on.titles) <= phones and len(on.titles) == 12, on.titles
+        line = [m for m in logs if m.startswith("Device-role ranking:")]
+        assert line == ["Device-role ranking: device ask acted (path=drifted, core_pool=0, "
+                        "topped_up=20, core_window=15)."], logs
+        # counts and fixed flags only: no family, query or intent text
+        for m in logs:
+            assert "phone" not in m.split("(")[-1] and DRIFT_QUERY not in m
+            assert not any(t.casefold() in m.casefold() for t in LISTING_INTENTS), m
+        # before 2026-12-01 the strict reader read these intents as a camera ask, a
+        # battery accessory ask and nothing: no drift path, the ask dropped, cameras judged
+        with patched(dr, {"names_device_intent": dr.names_device}), \
+                captured_logs("app.main") as old_logs:
+            old = run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS,
+                      scores=scores)
+        assert not set(old.rerank.calls[0]["window"]) & phones
+        assert any("dropped (minority_pool" in m for m in old_logs), old_logs
+        # knob off: the pool retrieval gave, no catalog read
+        with _catalog_reads() as off_reads:
+            off = run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS,
+                      scores=scores, knob_values={"DEVICE_ROLE_RANKING": False})
+        assert off_reads == [] and not set(off.rerank.calls[0]["window"]) & phones
+        assert not set(off.titles) & phones
+        # TYPE_AWARE_RANKING off: the frozen pre-change path, no catalog read either
+        with _catalog_reads() as untyped_reads:
+            run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS,
+                scores=scores, typed=False)
+        assert untyped_reads == []
+
+
+def test_a_normal_path_ask_with_few_core_rows_is_topped_up():
+    """The family leads the raw head (phone cases name the phone) but the pool holds 2
+    phones: the catalog's phones whose title carries a word of the shopper's beyond the
+    device noun ("unlocked", "android") join it until the pool holds 2 x RERANK_INPUT_K
+    core rows or the family runs out, after the pool retrieval gave (the gates read it),
+    and the window's core tier seats them. The page grows by the rows added, nothing else
+    moves. A row read in has no embedding score and its own tail note."""
+    rows = _electronics(PHONE_CASES + CATALOG_PHONES)
+    hits = {"unlocked android smartphone": PHONE_CASES + CATALOG_PHONES[:2]}
+    retrieved = {t.casefold() for t in PHONE_CASES + CATALOG_PHONES[:2]}
+    for shape in SHAPES:
+        with captured_logs("app.main") as logs:
+            on = run("unlocked android smartphone", rows, hits, shape=shape,
+                     intents=list(hits), top_k=50)
+        window = on.rerank.calls[0]["window"]
+        assert set(window) <= {t.casefold() for t in CATALOG_PHONES} and len(window) == 15
+        assert window[:2] == [t.casefold() for t in CATALOG_PHONES[:2]]   # retrieved first
+        assert any("acted (path=normal, core_pool=2, topped_up=18, core_window=15)" in m
+                   for m in logs), logs
+        assert on.out["total_results"] == len(PHONE_CASES) + len(CATALOG_PHONES)
+        # nothing is judged here (the fake reranker scores no row): a retrieved row keeps
+        # its cosine and the embedding note, a row read in has no score and says so
+        for r in on.results:
+            if r["Product_title"].casefold() in retrieved:
+                assert isinstance(r["score"], float), r
+                assert r["reason"] == main._TAIL_REASON, r["reason"]
+            else:
+                assert r["score"] is None and r["reason"] == main._CATALOG_TAIL_REASON, r
+        # with 15 core rows already in the pool it is filled for page 2 (the fixture's
+        # other 5 phones), its window untouched: test_a_window_of_core_rows_is_filled_...
+        many = {"unlocked android smartphone": PHONE_CASES[:6] + CATALOG_PHONES[:15]}
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            run("unlocked android smartphone", rows, many, shape=shape, intents=list(many))
+        assert reads == ["phone"] and any(
+            "core_pool=15, topped_up=5, core_window=15" in m for m in logs), logs
+
+
+def test_the_normal_path_alone_tops_up_a_pool_below_rerank_input_k_core_rows():
+    """Pinned apart from the drift path: the head names the phone (cases) but only one of
+    the two intents asks for a phone, so the pool is no drift and only the NORMAL path can
+    read the catalog. It holds 5 core phones -- more than _DRIFT_MIN_CORE, fewer than
+    RERANK_INPUT_K -- so it is topped up toward 2 x RERANK_INPUT_K core rows (here the
+    family's other 15)."""
+    intents = ["shockproof phone case for galaxy", "unlocked android smartphone"]
+    rows = _electronics(PHONE_CASES + CATALOG_PHONES)
+    hits = {intents[0]: PHONE_CASES, intents[1]: CATALOG_PHONES[:5]}
+    assert not main._intents_name_device(intents, "phone")
+    for shape in SHAPES:
+        assert not main._drifted_device_pool(as_rows(rows, shape), "phone", intents)
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run("unlocked android smartphone", rows, hits, shape=shape, intents=intents,
+                     top_k=50)
+        assert reads == ["phone"], reads
+        assert any("acted (path=normal, core_pool=5, topped_up=15, core_window=15)" in m
+                   for m in logs), logs
+        assert set(on.rerank.calls[0]["window"]) <= {t.casefold() for t in CATALOG_PHONES}
+
+
+# 2026-12-01, page 2: on gte-small + qwen3.8-27b E2's pool held 15 phones, so the top-up
+# (then: fewer than RERANK_INPUT_K core rows) read nothing, and after the 15th phone page 2
+# drifted to a tablet, a document camera, an IP camera and two digital cameras. A pool
+# holding RERANK_INPUT_K to 2 x RERANK_INPUT_K - 1 core rows is now filled up to
+# main._DEVICE_FILL_WINDOWS x RERANK_INPUT_K, behind a window it does not touch.
+FILL_PHONES = CATALOG_PHONES + [f"Motorola Moto G{i} Unlocked Android Smartphone 64GB"
+                                for i in range(20, 40)]
+FILL_QUERY = "unlocked android smartphone"
+BATTERY_PHONES = [f"TCL 30 XL Unlocked Android Smartphone with 5000mAh Battery, Model {i}"
+                  for i in range(6)]
+
+
+def test_a_window_of_core_rows_is_filled_for_page_two():
+    """16 phones, then 8 digital cameras: the window is the 15 phones it was with nothing
+    read in, row for row (the same reranker call); the catalog's other phones follow the
+    pool, lead the unjudged band ahead of the cameras, and the phone the reranker rejected
+    stays last (REJECTS_AFTER_TAIL). Pages 1 and 2 at 12 cards: 24 phones (were 15 phones,
+    the 8 cameras and the reject)."""
+    from app import device_catalog
+    assert main._DEVICE_FILL_WINDOWS * cfg.RERANK_INPUT_K == 30
+    intents = [FILL_QUERY]
+    rows = _electronics(FILL_PHONES + CAMERAS[:8])
+    hits = {FILL_QUERY: FILL_PHONES[:16] + CAMERAS[:8]}
+    scores = {**_scores_for(FILL_PHONES[:14], 90), FILL_PHONES[14]: 30}
+    phones = [t.casefold() for t in FILL_PHONES]
+    cameras = [t.casefold() for t in CAMERAS[:8]]
+    for shape in SHAPES:
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(FILL_QUERY, rows, hits, shape=shape, intents=intents, scores=scores,
+                     top_k=50)
+        with patched(device_catalog, {"core_rows": lambda *a, **k: []}):
+            stub = run(FILL_QUERY, rows, hits, shape=shape, intents=intents, scores=scores,
+                       top_k=50)
+        # the window and what the reranker is told: as with nothing read in
+        assert on.rerank.calls[0]["window"] == stub.rerank.calls[0]["window"] == phones[:15]
+        assert on.rerank.calls[0]["constraints"] == stub.rerank.calls[0]["constraints"]
+        assert reads == ["phone"]
+        assert any("acted (path=normal, core_pool=16, topped_up=14, core_window=15)" in m
+                   for m in logs), logs
+        # judged (the reject aside), the unjudged pool phone, the 14 read in, the cameras,
+        # the reject
+        assert on.titles == phones[:14] + [phones[15]] + phones[16:30] + cameras \
+            + [phones[14]], on.titles
+        assert stub.titles == phones[:14] + [phones[15]] + cameras + [phones[14]], stub.titles
+        assert set(on.titles[:24]) <= set(phones) and len(on.titles[:24]) == 24
+        for r in on.results[15:29]:
+            assert r["score"] is None and r["reason"] == main._CATALOG_TAIL_REASON, r
+        # knob off: nothing read, the page of the pool retrieval gave
+        with _catalog_reads() as off_reads:
+            off = run(FILL_QUERY, rows, hits, shape=shape, intents=intents, scores=scores,
+                      top_k=50, knob_values={"DEVICE_ROLE_RANKING": False})
+        assert off_reads == [] and set(off.titles) == set(phones[:16] + cameras)
+        assert run.last_entries[0]["device"] is None
+
+
+def test_a_page_two_fill_never_takes_a_window_seat():
+    """The window is ordered on the pool retrieval gave, the rows read in after it: read
+    in with the pool, a phone matching an intent retrieval found nothing for would take
+    that intent's seat (_seat_intents) and push a retrieved phone out of the window. Run at
+    16 retrieved phones and at exactly RERANK_INPUT_K (15), the branch's boundary: a `>`
+    there seated a battery phone read in at 15 (the 2026-12-01 review's mutant)."""
+    from app import device_catalog
+    intents = [FILL_QUERY, "android smartphone 5000mah battery"]
+    rows = _electronics(FILL_PHONES[:20] + BATTERY_PHONES + CAMERAS[:4])
+    ask = dr.DeviceAsk("phone", False, False)
+    for n_core in (cfg.RERANK_INPUT_K, cfg.RERANK_INPUT_K + 1):
+        hits = {FILL_QUERY: FILL_PHONES[:n_core] + CAMERAS[:4]}
+        for shape in SHAPES:
+            with _catalog_reads() as reads, captured_logs("app.main") as logs:
+                on = run(FILL_QUERY, rows, hits, shape=shape, intents=intents, top_k=50)
+            with patched(device_catalog, {"core_rows": lambda *a, **k: []}):
+                stub = run(FILL_QUERY, rows, hits, shape=shape, intents=intents, top_k=50)
+            window = on.rerank.calls[0]["window"]
+            assert reads == ["phone"] and window == stub.rerank.calls[0]["window"], \
+                (n_core, window)
+            assert any(f"acted (path=normal, core_pool={n_core}, topped_up=" in m
+                       for m in logs), logs
+            # the battery phones were read in first (they match the second intent best) ...
+            read_in = [t for t in on.titles if t not in stub.titles]
+            assert read_in[:6] == [t.casefold() for t in BATTERY_PHONES], read_in
+            # ... and ordered WITH the pool, one would have taken the second intent's seat
+            with knobs(), served(rows, hits, shape):
+                pool = S.search_products(intents, top_k=60)
+                added = device_catalog.core_rows(
+                    "phone", intents, FILL_QUERY,
+                    limit=main._DEVICE_FILL_WINDOWS * cfg.RERANK_INPUT_K - n_core,
+                    skip_keys={S.title_key(r["Product_title"]) for r in pool},
+                    must_match="unlocked android")
+                mixed = main._flat_window(pool + added, None, intents, True, device=ask)
+            mixed_window = [r["Product_title"].casefold() for r in mixed[:15]]
+            assert mixed_window != window, n_core
+            assert BATTERY_PHONES[0].casefold() in mixed_window, mixed_window
+
+
+# A Fashion watch ask in miniature for the window branch's other inputs (2026-12-01
+# review: dropping the type request, the fit / age reading or the gender interleave from
+# the branch's recursion passed every test): no gender stated, a type request
+# ({accessory}), a children's wristwatch product_type leaves untyped high in the raw head,
+# a dress, the women's quartz watches of the first intent ahead of its men's watches, and
+# the second intent's watches below them all in raw score.
+FILL_WATCH_QUERY = "vintage wrist watch"
+FILL_WATCH_INTENTS = ["vintage wrist watch", "vintage mechanical watch"]
+FILL_WOMEN_WATCHES = [f"Vintage Women's Quartz Wrist Watch Rose Gold Style {i}" for i in range(14)]
+FILL_MEN_WATCHES = [f"Vintage Men's Automatic Wrist Watch Leather Strap Style {i}" for i in range(6)]
+FILL_MECH_WATCHES = [f"Vintage Women's Mechanical Wrist Watch Brass Case Style {i}"
+                     for i in range(12)]
+FILL_KIDS_WATCH = "Vintage Kids Quartz Wristwatch for Boys and Girls Cartoon Style"
+FILL_DRESSES = [f"Vintage Women's Floral Tea Dress Style {i}" for i in range(3)]
+
+
+def test_a_watch_pools_page_two_fill_keeps_its_window_row_for_row():
+    """23 core watches retrieved, 7 more read in for page 2: the window is the one the
+    pool gives with nothing read in -- the type tier's intent round-robin (the second
+    intent's watches seated though they score lowest), the women's / men's interleave and
+    the adult default (the children's watch behind the adults, out of the window) all hold
+    in the branch's recursion."""
+    from app import device_catalog
+    women = FILL_WOMEN_WATCHES + FILL_MECH_WATCHES + FILL_DRESSES
+    rows = ([row(t, cat="Women's Clothing", gender="women") for t in women]
+            + [row(t, cat="Men's Clothing", gender="men") for t in FILL_MEN_WATCHES]
+            + [row(FILL_KIDS_WATCH, cat="Girls' Clothing")])
+    first = ([FILL_DRESSES[0], FILL_KIDS_WATCH] + FILL_WOMEN_WATCHES[:10] + FILL_MEN_WATCHES
+             + FILL_DRESSES[1:])
+    hits = {FILL_WATCH_INTENTS[0]: [(t, 0.95 - 0.002 * i) for i, t in enumerate(first)],
+            FILL_WATCH_INTENTS[1]: [(t, 0.80 - 0.002 * i)
+                                    for i, t in enumerate(FILL_MECH_WATCHES[:6])]}
+    men = {t.casefold() for t in FILL_MEN_WATCHES}
+    mech = {t.casefold() for t in FILL_MECH_WATCHES[:6]}
+    for shape in SHAPES:
+        served_rows = {r["Product_title"]: r for r in as_rows(rows, shape)}
+        assert main._row_type(served_rows[FILL_KIDS_WATCH]) == "unknown"
+        assert dr.is_core(served_rows[FILL_KIDS_WATCH], "watch")
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(FILL_WATCH_QUERY, rows, hits, shape=shape, intents=FILL_WATCH_INTENTS,
+                     top_k=50)
+        assert run.last_entries[0]["requested"] == frozenset({"accessory"})
+        with patched(device_catalog, {"core_rows": lambda *a, **k: []}):
+            stub = run(FILL_WATCH_QUERY, rows, hits, shape=shape,
+                       intents=FILL_WATCH_INTENTS, top_k=50)
+        window = on.rerank.calls[0]["window"]
+        assert reads == ["watch"] and window == stub.rerank.calls[0]["window"], window
+        assert any("acted (path=normal, core_pool=23, topped_up=7, core_window=15)" in m
+                   for m in logs), logs
+        # what the three inputs decide: men's watches interleaved, the second intent seated,
+        # the children's watch out
+        assert len(set(window) & men) >= 5 and len(set(window) & mech) >= 5, window
+        assert FILL_KIDS_WATCH.casefold() not in window, window
+        read_in = [t for t in on.titles if t not in stub.titles]
+        assert len(read_in) == 7 and not set(read_in) & set(window), read_in
+
+
+def test_a_pool_with_two_windows_of_core_rows_or_a_dropped_ask_reads_nothing():
+    """30 core rows: nothing to fill. A pool whose head is not about the device (16
+    phones deep behind 16 Grocery rows, the intents naming the phone but the head no
+    Electronics drift) drops the ask and reads nothing."""
+    rows = _electronics(FILL_PHONES + CAMERAS[:4])
+    full = {FILL_QUERY: FILL_PHONES[:30] + CAMERAS[:4]}
+    teas = [f"Organic Green Tea Bags Pack of {i}" for i in range(16)]
+    deep = {FILL_QUERY: teas + FILL_PHONES[:16]}
+    for shape in SHAPES:
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            run(FILL_QUERY, rows, full, shape=shape, intents=[FILL_QUERY], top_k=50)
+        assert reads == [] and any("acted (path=normal, core_pool=30, topped_up=0, "
+                                   "core_window=15)" in m for m in logs), logs
+        grocery = [row(t, vertical="Grocery") for t in teas] + rows
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(FILL_QUERY, grocery, deep, shape=shape, intents=[FILL_QUERY], top_k=50)
+        assert run.last_entries[0]["device"] is None and reads == [], reads
+        assert any("dropped (minority_pool, core_pool=16, read_in=0)" in m for m in logs), logs
+        assert len(on.titles) == 32
+
+
+# 2026-12-01 review (real catalog, gte-small): "kids phone", "toy phone", "phone for
+# toddler", "big button phone for elderly" ... lead with the family but hold one core
+# phone; reading every core phone in seated 15 generic smartphones over what retrieval
+# had found. The normal path reads only phones whose title carries the shopper's own word
+KIDS_WATCH_PHONES = [f"Kids Smart Watch Phone with GPS Tracker and SOS Call Style {i}"
+                     for i in range(14)]
+SENIOR_PHONES = ["Easyfone Prime-A1 4G Big Button Cell Phone for Seniors, Unlocked",
+                 "Jitterbug Flip2 Big Button Cell Phone for Seniors"]
+
+
+def test_a_kind_of_device_the_catalog_has_no_core_rows_for_keeps_its_pool():
+    rows = _electronics(KIDS_WATCH_PHONES + CATALOG_PHONES + SENIOR_PHONES)
+    hits = {"kids phone": KIDS_WATCH_PHONES + CATALOG_PHONES[:1]}
+    retrieved = {t.casefold() for t in hits["kids phone"]}
+    from app import device_catalog
+    for query, read in (("kids phone", set()), ("toy phone", set()),
+                        ("phone for toddler", set()),
+                        ("big button phone for elderly", set(SENIOR_PHONES)),
+                        ("phone for seniors", set(SENIOR_PHONES))):
+        intents = list(hits)
+        for shape in SHAPES:
+            with _catalog_reads() as reads, captured_logs("app.main") as logs:
+                on = run(query, rows, hits, shape=shape, intents=intents, top_k=50)
+            # the ask acts on what retrieval found, as before 2026-12-01
+            assert run.last_entries[0]["device"] == dr.DeviceAsk("phone", False, False)
+            assert reads == ["phone"], (query, reads)
+            added = set(on.titles) - retrieved
+            assert added == {t.casefold() for t in read}, (query, added)
+            assert any(f"acted (path=normal, core_pool=1, topped_up={len(read)}," in m
+                       for m in logs), (query, logs)
+            if not read:
+                # byte for byte the page of a top-up that reads nothing
+                with patched(device_catalog, {"core_rows": lambda *a, **k: []}):
+                    stub = run(query, rows, hits, shape=shape, intents=intents, top_k=50)
+                assert on.rerank.calls[0]["window"] == stub.rerank.calls[0]["window"]
+                assert on.titles == stub.titles, query
+
+
+def test_a_short_pools_gates_read_only_what_retrieval_found():
+    """A watch ask whose retrieval found 5 smartwatches (Electronics): the top-up reads 12
+    Fashion wristwatches "for men" in, so 12 of the first 15 rows would be Fashion -- yet
+    the type request ("watch" -> accessory) stays dropped as in a non-Fashion pool, on the
+    pool retrieval gave, with the device knob on or off (2026-12-01 review)."""
+    smart = [f"Garmin Forerunner {i} GPS Running Smartwatch" for i in range(5)]
+    wrist = [f"Casio Men's Classic Quartz Analog Wrist Watch Model {i}" for i in range(12)]
+    rows = _electronics(smart) + [row(t, cat="Men's Clothing") for t in wrist]
+    query, intents = "watch for men", ["men's watch"]
+    hits = {intents[0]: smart}
+    real_ask, asks = main._effective_ask, []
+
+    def effective_ask(q, candidates):
+        asks.append(real_ask(q, candidates))
+        return asks[-1]
+
+    for shape in SHAPES:
+        for knob in (True, False):
+            asks.clear()
+            with captured_logs("app.main") as logs, \
+                    patched(main, {"_effective_ask": effective_ask}):
+                on = run(query, rows, hits, shape=shape, intents=intents, top_k=24,
+                         knob_values={"DEVICE_ROLE_RANKING": knob})
+            assert run.last_entries[0]["requested"] is None, (shape, knob)
+            assert asks == [None], asks       # no fit / age reading in a non-Fashion pool
+            assert any("type request dropped (non_fashion_pool)" in m for m in logs), logs
+            types = [c.get("type") for c in on.rerank.calls[0]["constraints"]]
+            assert types == (["product_type"] if knob else []), (knob, types)
+            if knob:
+                assert any("acted (path=normal, core_pool=5, topped_up=12, core_window=15)"
+                           in m for m in logs), logs
+
+
+def test_a_short_pools_window_reads_only_retrieved_rows_as_its_raw_head():
+    """End to end (_ranked_pool passes `retrieved` to _flat_window): a watch ask whose
+    retrieval found 6 men's wrist watches (typed accessory: the type request acts) gets
+    the catalog's other men's watches read in, among them a "Wristwatch" product_type
+    leaves untyped (15 core watches in the catalog are). Read in at #7, it would count as
+    a raw-head row and take a first-tier seat in place; it is no raw row, so it waits
+    behind every watch of the requested type."""
+    casio = [f"Casio Men's Classic Quartz Analog Wrist Watch Model {i}" for i in range(9)]
+    untyped = "Men's Classic Design PU Leather Band Quartz Wristwatch"
+    rows = [row(t, cat="Men's Clothing") for t in casio + [untyped]]
+    query, intents = "men's wrist watch", ["men's wristwatch"]
+    hits = {intents[0]: casio[:6]}
+    for shape in SHAPES:
+        served_rows = {r["Product_title"]: r for r in as_rows(rows, shape)}
+        assert main._row_type(served_rows[untyped]) == "unknown"
+        assert all(main._row_type(served_rows[t]) == "accessory" for t in casio)
+        with captured_logs("app.main") as logs:
+            on = run(query, rows, hits, shape=shape, intents=intents, top_k=24)
+        assert run.last_entries[0]["requested"] == frozenset({"accessory"})
+        assert any("acted (path=normal, core_pool=6, topped_up=4, core_window=10)" in m
+                   for m in logs), logs
+        window = on.rerank.calls[0]["window"]
+        assert window[-1] == untyped.casefold(), window              # tier 1, last
+
+
+def test_a_dropped_ask_keeps_the_pool_retrieval_gave():
+    """A drifted pool whose family supply cannot reach _DRIFT_MIN_CORE: the gate drops
+    the ask, and the rows the top-up read in leave again (they were only for it)."""
+    rows = _electronics(CAMERAS + CATALOG_PHONES[:1])
+    hits = {LISTING_INTENTS[0]: CAMERAS}
+    for shape in SHAPES:
+        with captured_logs("app.main") as logs:
+            on = run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS)
+        off = run(DRIFT_QUERY, rows, hits, shape=shape, intents=LISTING_INTENTS,
+                  knob_values={"DEVICE_ROLE_RANKING": False})
+        assert run.last_entries[0]["device"] is None
+        assert on.titles == off.titles and on.out["total_results"] == off.out["total_results"]
+        # the top-up read the catalog's one phone in, and it left again with the ask
+        assert any("dropped (minority_pool, core_pool=0, read_in=1)" in m for m in logs), logs
+    # A SHORT drifted pool (4 cameras): the phone read in would be 1 of the first 5 rows and
+    # make the family "lead" that head. The gate reads the pool retrieval gave, so the ask
+    # is still a drift with too few phones, and is dropped
+    short = {LISTING_INTENTS[0]: CAMERAS[:4]}
+    for shape in SHAPES:
+        with captured_logs("app.main") as logs:
+            on = run(DRIFT_QUERY, rows, short, shape=shape, intents=LISTING_INTENTS)
+        off = run(DRIFT_QUERY, rows, short, shape=shape, intents=LISTING_INTENTS,
+                  knob_values={"DEVICE_ROLE_RANKING": False})
+        assert run.last_entries[0]["device"] is None
+        assert on.titles == off.titles and len(on.titles) == 4, on.titles
+        assert any("dropped (minority_pool, core_pool=0, read_in=1)" in m for m in logs), logs
+
+
+def test_the_top_up_skips_rows_the_shopper_excluded():
+    """"... that isn't red": the excluded rows left the pool (exclusions.py), and the
+    catalog's red phones are never read back in, though they carry the shopper's
+    "unlocked" (and "red") as the phones read in do."""
+    reds = [f"Motorola Moto G{i} Unlocked Android Smartphone 64GB Red" for i in range(30, 36)]
+    query = "an unlocked smartphone that isn't red"
+    rows = _electronics(PHONE_CASES + CATALOG_PHONES[:4] + reds)
+    hits = {"unlocked android smartphone": PHONE_CASES + CATALOG_PHONES[:2]}
+    for shape in SHAPES:
+        on = run(query, rows, hits, shape=shape, intents=list(hits), top_k=50)
+        assert not any(t.casefold() in on.titles for t in reds), on.titles
+        assert set(on.rerank.calls[0]["window"][:4]) == {t.casefold()
+                                                        for t in CATALOG_PHONES[:4]}
+
+
+SAMSUNG_PHONES = [f"Samsung Galaxy A70 Unlocked Android Smartphone 128GB Edition {i}"
+                  for i in range(8)]
+
+
+def test_a_word_the_shopper_negated_never_brings_a_row_in():
+    """2026-12-01 review: "android phone but not samsung" held 28 core phones, so the
+    page-2 fill read the catalog -- on must_match "but not samsung", i.e. BY the word
+    "samsung": two Samsung phones, unjudged, on page 2. exclusions.py does not know brand
+    names. A negated clause now selects nothing (that ask reads nothing at all), and with
+    a word left to match ("unlocked") the rows read in skip every title carrying a negated
+    word, on the normal path and the drifted one -- whose intents may name the brand."""
+    from app import device_catalog
+    samsung = {t.casefold() for t in SAMSUNG_PHONES}
+    rows = _electronics(FILL_PHONES[:30] + SAMSUNG_PHONES + CAMERAS[:4])
+    hits = {FILL_QUERY: FILL_PHONES[:16] + CAMERAS[:4]}
+    for shape in SHAPES:
+        # what the pre-fix reader asked of the catalog: the Samsung phones, by "samsung"
+        with knobs(), served(rows, hits, shape):
+            old = device_catalog.core_rows("phone", [FILL_QUERY], "android phone but not "
+                                           "samsung", limit=14, must_match="but not samsung")
+        assert old and {r["Product_title"].casefold() for r in old} <= samsung
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run("android phone but not samsung", rows, hits, shape=shape,
+                     intents=[FILL_QUERY], top_k=50)
+        assert reads == [] and not set(on.titles) & samsung, on.titles
+        assert any("core_pool=16, topped_up=0, core_window=15" in m for m in logs), logs
+        # a word to match left: the Motorola phones carrying it, never a Samsung one,
+        # though the 8 Samsung phones carry "unlocked" too
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run("unlocked android phone but not samsung", rows, hits, shape=shape,
+                     intents=[FILL_QUERY], top_k=50)
+        assert reads == ["phone"] and not set(on.titles) & samsung, on.titles
+        assert any("core_pool=16, topped_up=14, core_window=15" in m for m in logs), logs
+        # the drifted path: no must_match, an intent naming Samsung -- still none read in
+        drift = {LISTING_INTENTS[0]: CAMERAS}
+        query = "I need a smartphone with a great camera and battery life, but not a samsung"
+        with _catalog_reads() as reads, captured_logs("app.main") as logs:
+            on = run(query, _electronics(CAMERAS + CATALOG_PHONES + SAMSUNG_PHONES), drift,
+                     shape=shape, intents=LISTING_INTENTS, top_k=50)
+        assert reads == ["phone"] and not set(on.titles) & samsung, on.titles
+        assert any("acted (path=drifted, core_pool=0, topped_up=20, core_window=15)" in m
+                   for m in logs), logs
+
+
+def test_catalog_top_up_rows_have_the_search_products_shape():
+    """Each row the top-up adds is the row search_products returns for that catalog index
+    on the same backend shape -- every column, NaN -> None, catalog_index -- except its
+    score and source_intent (None: no embedding placed it; the best-matching intent)."""
+    from app import device_catalog
+    rows = _electronics(CAMERAS[:3] + CATALOG_PHONES[:5])
+    for shape in SHAPES:
+        hits = {"x": CATALOG_PHONES[:5]}
+        with knobs(), served(rows, hits, shape):
+            want = {r["catalog_index"]: r for r in S.search_products(["x"])}
+            got = device_catalog.core_rows("phone", ["moto g smartphone"], "moto g", limit=10)
+        assert {r["catalog_index"] for r in got} == set(want), got
+        for r in got:
+            w = want[r["catalog_index"]]
+            assert list(r) == list(w), (shape, list(r), list(w))
+            assert {k: v for k, v in r.items() if k not in ("score", "source_intent")} == \
+                {k: v for k, v in w.items() if k not in ("score", "source_intent")}, shape
+            assert r["score"] is None and r["source_intent"] == "moto g smartphone"
+            assert not any(isinstance(v, float) and math.isnan(v) for v in r.values())
+
+
+def test_the_top_up_tokenizer_is_pinned():
+    """device_catalog ranks and matches with app/keyword_search.py's tokenizer, a private
+    name of a module Keyword Search owns: a change made there for Keyword Search would
+    silently reorder every device top-up and change what must_match reads, so it shows up
+    here first (2026-12-01 review)."""
+    from app import device_catalog
+    assert device_catalog._tokenize("Samsung Galaxy A10 32GB Unlocked Smartphone - Red, for "
+                                    "the 5G (Don't)") == [
+        "samsung", "galaxy", "a10", "32gb", "unlocked", "smartphone", "red", "5g", "don", "t"]
+
+
+def test_must_match_skips_one_letter_words():
+    """A contraction leaves a one-letter word ("don't" -> "don", "t"): it is no word the
+    shopper asked for, and "t" matched every "T-Mobile" phone."""
+    from app import device_catalog
+    titles = ["Samsung Galaxy S7 T-Mobile Smartphone 32GB", "Nokia 3310 Unlocked Cell Phone"]
+    rows = _electronics(titles)
+    for shape in SHAPES:
+        with knobs(), served(rows, {}, shape):
+            assert all(dr.is_core(r, "phone") for r in as_rows(rows, shape))
+            assert device_catalog.core_rows("phone", ["smartphone"], "x", limit=5,
+                                            must_match="i don't") == []
+            got = device_catalog.core_rows("phone", ["smartphone"], "x", limit=5,
+                                           must_match="i don't want t-mobile")
+        assert [r["Product_title"] for r in got] == [titles[0]]
+
+
+def test_catalog_top_up_ranks_lexically_then_by_rating():
+    """BM25 over the family's core titles against the intents + query, then the better
+    Bayesian rating, then the earlier row; each row's source_intent is the intent it
+    matches best (the first on ties); title keys skipped, none repeated, `limit` kept."""
+    from app import device_catalog
+    titles = ["Nokia 3310 Unlocked Cell Phone",
+              "TCL 30 XL Unlocked Smartphone with 5000mAh Battery and 50MP Camera",
+              "Samsung Galaxy A10 Unlocked Smartphone with Long Battery Life",
+              "Kyocera DuraXV Unlocked Flip Phone"]
+    rows = _electronics(titles)
+    # tied rows (no intent match), the better-rated one LATER in the catalog: rating beats
+    # position
+    rows[0]["average_rating"], rows[0]["rating_number"] = 3.0, 900
+    rows[3]["average_rating"], rows[3]["rating_number"] = 4.9, 900
+    intents = ["smartphone long battery life", "smartphone 50mp camera"]
+    for shape in SHAPES:
+        with knobs(), served(rows, {}, shape):
+            assert all(dr.is_core(r, "phone") for r in as_rows(rows, shape))
+            got = device_catalog.core_rows("phone", intents, "phone with a long battery",
+                                           limit=10)
+            again = device_catalog.core_rows("phone", intents, "phone with a long battery",
+                                             limit=2, skip_keys={titles[2].casefold()})
+            # a word only the QUERY carries counts too ("cell": no intent names it), ahead
+            # of the better rating
+            cell = device_catalog.core_rows("phone", ["unlocked"], "cell phone", limit=4)
+            # must_match: only titles sharing a word of 2+ characters with it
+            matched = device_catalog.core_rows("phone", intents, "x", limit=10,
+                                               must_match="the flip, don't")
+            none = device_catalog.core_rows("phone", intents, "x", limit=10,
+                                            must_match="kids toy t")
+            # must_not_match: no title sharing a word of 2+ characters with it, alone or
+            # with must_match; a one-letter word blocks nothing
+            blocked = device_catalog.core_rows("phone", intents, "phone with a long battery",
+                                               limit=10, must_not_match="samsung, flip")
+            both = device_catalog.core_rows("phone", intents, "x", limit=10,
+                                            must_match="unlocked", must_not_match="tcl 30")
+            letter = device_catalog.core_rows("phone", intents, "x", limit=10,
+                                              must_not_match="t")
+            nothing_left = device_catalog.core_rows("phone", intents, "x", limit=10,
+                                                    must_not_match="unlocked")
+        order = [r["Product_title"] for r in got]
+        assert set(order[:2]) == {titles[1], titles[2]}, order        # the lexical matches
+        assert order[2:] == [titles[3], titles[0]], order              # then by rating
+        by_title = {r["Product_title"]: r["source_intent"] for r in got}
+        assert by_title[titles[1]] == intents[1] and by_title[titles[2]] == intents[0]
+        assert by_title[titles[0]] == intents[0]                       # no match: the first
+        assert [r["Product_title"] for r in again] == [titles[1], titles[3]]
+        assert cell[0]["Product_title"] == titles[0], [r["Product_title"] for r in cell]
+        assert [r["Product_title"] for r in matched] == [titles[3]]
+        assert none == []
+        assert [r["Product_title"] for r in blocked] == [titles[1], titles[0]]
+        assert [r["Product_title"] for r in both] == [titles[2], titles[3], titles[0]]
+        assert len(letter) == 4 and nothing_left == []
+
+
+# ------------------------------------------------------------------ meal plans (2026-12-01)
+def test_meal_plan_window_spreads_across_meals_and_slots_group_by_meal():
+    """The translator interleaves the meals' ingredients, so the recipe window's one seat
+    per slot judges every meal (15 of 17 slots here: 5-6 per meal, the design measured
+    5/5/5 at 24 on gte-small, M5); the page is the shared slot, then each meal's own, a rejected slot
+    last within its group, all 17 on ONE page; TYPE_AWARE_RANKING off builds the same
+    plan (its slots in rank order)."""
+    from app import meal_plan as mp
+
+    meals = [{"name": "A", "ingredients": ["eggs"] + [f"a{i}" for i in range(2, 7)]},
+             {"name": "B", "ingredients": ["eggs"] + [f"b{i}" for i in range(2, 7)]},
+             {"name": "C", "ingredients": [f"c{i}" for i in range(1, 7)]}]
+    intents = mp.interleave([m["ingredients"] for m in meals])
+    assert len(intents) == 17 and intents[:4] == ["eggs", "c1", "a2", "b2"], intents
+    rows = [row(f"{t} product {n}", vertical="Grocery") for t in intents
+            for n in ("one", "two")]
+    hits = {t: [f"{t} product one", f"{t} product two"] for t in intents}
+    scores = {f"{t} product one": 70 for t in intents}
+    scores["a3 product one"] = 30            # the reranker rejects a3's best option
+    for shape in SHAPES:
+        r = run("ingredients for three meals", rows, hits, shape=shape, intents=intents,
+                bundle_type="recipe", scores=scores, meals=meals)
+        window = r.rerank.calls[0]["window"]
+        assert window == [f"{t} product one" for t in intents[:15]], window
+        judged = {m["name"]: sum(t in intents[:15] for t in m["ingredients"]) for m in meals}
+        assert judged == {"A": 6, "B": 5, "C": 5}, judged      # eggs counts for A and B
+        order = [c["source_intent"] for c in r.results]
+        assert order == (["eggs", "a2", "a4", "a5", "a6", "a3"] + [f"b{i}" for i in range(2, 7)]
+                         + [f"c{i}" for i in range(1, 7)]), order
+        assert (r.out["total_results"], r.out["total_pages"]) == (17, 1)
+        plan = r.out["meal_plan"]
+        assert plan["shared"] == [{"term": "eggs", "meals": [0, 1]}]
+        assert all(m["missing"] == [] for m in plan["meals"])
+        off = run("ingredients for three meals", rows, hits, shape=shape, intents=intents,
+                  bundle_type="recipe", scores=scores, meals=meals, typed=False)
+        assert off.out["meal_plan"] == plan
+        assert [c["source_intent"] for c in off.results][0] == "eggs"
+        # no meals from the translator: today's recipe page (rank order, top_k a page)
+        flat = run("ingredients for three meals", rows, hits, shape=shape, intents=intents,
+                   bundle_type="recipe", scores=scores)
+        assert flat.out["meal_plan"] is None and flat.out["total_pages"] == 2
+        assert [c["source_intent"] for c in flat.results][-1] != "a3"
 
 # ------------------------------------------------------------------ plain runner
 if __name__ == "__main__":
