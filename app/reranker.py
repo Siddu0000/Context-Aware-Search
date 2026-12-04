@@ -419,8 +419,8 @@ def rerank(
         detail = query_guard.error_detail(e)
         if errors is not None:
             errors.append({"stage": "rerank", "code": code, "detail": detail})
-        logger.warning("Rerank failed (%s: %s). Embedding-order fallback.",
-                       type(e).__name__, detail)
+        logger.warning("Rerank failed (%s). Embedding-order fallback.",
+                       query_guard.error_label(e, detail))
         fallback = []
         for product in candidates[:top_k]:
             product = dict(product)

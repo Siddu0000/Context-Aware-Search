@@ -13,7 +13,11 @@ asked for --, an outfit ask, which is a flat page of garments unless
 OUTFIT_BUNDLES_ENABLED, the hyde and hybrid benchmark modes, and since 2026-10-27 the
 Oct 27 meeting's "gift for a vintage watch collector" -- WARN unless the first intent
 is a watch itself, with at most one storage piece and no tool or care intent (owner
-call D1) -- and "laptop for college": WARN on an intent that is not a laptop itself),
+call D1) -- and "laptop for college": WARN on an intent that is not a laptop itself;
+since 2026-12-01 a meal plan, "ingredients for three easy dinners this week" -- WARN on
+fewer than 2 meals, no ingredient two meals share, or a meal ingredient missing from the
+reply's search_terms -- and the pancakes row WARNs if the app sent one named dish the
+meal-plan prompt: a routing check, as no model reply can cause it),
 the reranker (with and without constraints, a typed clothing window -- rows annotated
 like /search's, so with subtype= and audience= -- under the [product_type] and guest
 [occasion] constraints app/main.py adds for a wedding guest's clothing ask: WARN if a
@@ -45,10 +49,10 @@ and FAILs any row a memo hit answered.
 It needs no index and no Spark, so it runs while the index is deleted. Run it
 FIRST after any model change, before paying ~$20 for an index build.
 
-Cost: 43 LLM calls -- roughly 3.6 minutes at Qwen's measured ~5 s per call. (The
+Cost: 44 LLM calls -- roughly 3.7 minutes at Qwen's measured ~5 s per call. (The
 prompt-leak translator probe makes none: the guard refuses it before any LLM call.)
 Tokens, ESTIMATED, not measured on Qwen: ~50K prompt + ~3-4K completion, ~55K in all
-(an offline run on fakes sends 201K prompt characters over the 43 calls, ~4 per
+(an offline run on fakes sends 203K prompt characters over the 44 calls, ~4 per
 token; the QE prompt alone is ~5.9K characters, a rerank of 8-9 rows ~6.4-7.6K). The
 2026-10-12 Qwen run -- 25 calls, shorter prompts -- measured 19,102 tokens. Read the
 printed total.
@@ -168,6 +172,9 @@ _TYPED_CONSTRAINTS = [
 _DEVICE_QUERY = "gift for a vintage watch collector"
 # A device ask that is no gift: every intent should be the device (QE DEVICE bullet)
 _LAPTOP_QUERY = "laptop for college"
+# A meal ask naming no single dish (2026-12-01, MEAL_PLANS_ENABLED): RECIPE_MEALS_PROMPT.
+# Out of sample: not the review's G1 / G5, nor a prompt example
+_MEALS_QUERY = "ingredients for three easy dinners this week"
 # (title, vertical, category, color, material, kind): kind is what D1 makes of the row --
 # 'watch' (the gift: app/device_role.is_core), 'storage' (a display or storage piece:
 # below every watch) or 'care' (tools and cleaning supplies: capped at 40). Watches sit
@@ -358,12 +365,60 @@ def _translator_checks(rows):
         return str(cons)
 
     def recipe(p):
-        out = expand(p, "ingredients to make pancakes")
+        from app import translator as tr
+
+        q = "ingredients to make pancakes"
+        out = expand(p, q)
         intents = out["intents"]
         p.need(out["bundle_type"] == "recipe", f"bundle_type {out['bundle_type']!r}")
         p.need(len(intents) >= 4, f"only {len(intents)} ingredients: {intents}")
         p.need(any("flour" in i.lower() for i in intents), f"no flour in {intents}")
+        # 2026-12-01: one named dish gets RECIPE_PROMPT byte for byte, never the meal-plan
+        # prompt. A ROUTING check (app/meal_plan.asks_for_meals on this run's code and
+        # knobs): RECIPE_PROMPT's reply is never read for meals, so no model can cause it
+        p.prefer(tr.recipe_prompt(q) is tr.RECIPE_PROMPT and not out.get("meals"),
+                 "routing: one named dish was sent the meal-plan prompt")
         return "; ".join(intents)
+
+    def meals(p):
+        # 2026-12-01, MEAL_PLANS_ENABLED (the Nov 26 meeting on G1 / G5): an ask naming no
+        # single dish gets RECIPE_MEALS_PROMPT -- up to three meals planned together, a
+        # shared ingredient worded alike in every meal, every ingredient in search_terms.
+        # Out of sample: the review's G1 / G5 are not used here. The raw reply is read too
+        # (the app keeps only the meals' ingredients, so it cannot show what was missing)
+        from app import meal_plan
+        from app import translator as tr
+
+        replies, real = [], tr.generate_json
+
+        def spy(prompt, *args, **kwargs):
+            reply = real(prompt, *args, **kwargs)
+            replies.append(reply)
+            return reply
+
+        tr.generate_json = spy
+        try:
+            out = expand(p, _MEALS_QUERY)
+        finally:
+            tr.generate_json = real
+        p.need(out["bundle_type"] == "recipe", f"bundle_type {out['bundle_type']!r}")
+        p.need(out["intents"], "no ingredients")
+        p.prefer(cfg.MEAL_PLANS_ENABLED, "MEAL_PLANS_ENABLED is off: no meal plan is asked for")
+        plan = out.get("meals") or []
+        p.prefer(len(plan) >= 2, f"{len(plan)} meal(s), a plan needs 2 to 3")
+        uses = {}
+        for i, meal in enumerate(plan):
+            for t in meal["ingredients"]:
+                uses.setdefault(meal_plan.key(t), set()).add(i)
+        p.prefer(any(len(v) > 1 for v in uses.values()) or len(plan) < 2,
+                 "no ingredient two meals share")
+        raw = replies[-1] if replies and isinstance(replies[-1], dict) else {}
+        listed = {meal_plan.key(t) for t in tr._coerce_terms(raw.get("search_terms"))}
+        absent = [t for meal in meal_plan.read_meals(raw) for t in meal["ingredients"]
+                  if meal_plan.key(t) not in listed]
+        p.prefer(not absent, f"meal ingredients missing from search_terms: {absent}")
+        return " | ".join(f"{m['name']}: {', '.join(m['ingredients'])}" for m in plan) \
+            or "; ".join(out["intents"])
 
     def men_only(intents):
         return all(re.search(r"\bmen'?s?\b", s, re.I) and "women" not in s.lower()
@@ -470,6 +525,7 @@ def _translator_checks(rows):
         ("gibberish -> no intents", gibberish),
         ("gender constraint", gender),
         ("recipe bundle", recipe),
+        ("meal plan: three easy dinners", meals),
         ("outfit bundle" if cfg.OUTFIT_BUNDLES_ENABLED else "outfit ask -> flat garments",
          outfit),
         ("setup bundle", setup),

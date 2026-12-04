@@ -177,6 +177,10 @@ def _run_params(rerank_on: bool, fields: Tuple[str, ...], translate_on: bool) ->
         # Picks the general prompt (translator.general_prompt) and the outfit route, and
         # an eval can flip it in-process: off and on arms differ by prompt AND routing
         "outfit_bundles": cfg.OUTFIT_BUNDLES_ENABLED,
+        # 2026-12-01: picks RECIPE_MEALS_PROMPT for a recipe ask naming no single dish and
+        # routes several-meal asks to the recipe bundle; run_eval reads only the intents
+        # (the meals' ingredients), so an A/B of the knob is told apart here
+        "meal_plans": bool(getattr(cfg, "MEAL_PLANS_ENABLED", False)),
         # Same models + catalog + modes, different prompts: without these two a
         # pre/post prompt-edit pair differs only by timestamp in MLflow
         "prompts_sha": _prompts_sha(),

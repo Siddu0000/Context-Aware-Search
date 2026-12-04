@@ -28,6 +28,7 @@ import tempfile
 from typing import List, Tuple
 
 import app.config as cfg
+from app import query_guard
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,9 @@ def index_health(expected_rows: int) -> dict:
         state = str(st.get("detailed_state", "?"))
         rows = int(st.get("indexed_row_count") or 0)
     except Exception as e:  # noqa: BLE001 -- permissions, network, an odd reply: report it
-        return {"ok": False, "index": cfg.VS_INDEX, "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+        # "<Type>: <detail>" without the SDK's message (workspace host, principal, email):
+        # it reaches /healthz, the start-up log and 09's printed problem line (safety.md)
+        return {"ok": False, "index": cfg.VS_INDEX, "detail": query_guard.error_label(e)}
     ok = "ONLINE" in state and rows == expected_rows
     detail = "" if ok else (f"state {state}, {rows:,} vectors vs {expected_rows:,} catalog rows"
                             " -- a different catalog would hydrate the WRONG products")

@@ -9,7 +9,7 @@ from typing import Optional
 
 # Read as cfg.X, never `from app.config import X` — evals override cfg at runtime
 import app.config as cfg
-from app import llm_memo
+from app import llm_memo, query_guard
 
 logger = logging.getLogger(__name__)
 
@@ -122,10 +122,19 @@ class UnusableReply(LLMError):
 
 
 def error_code(exc: Exception) -> str:
-    """Short code for an exception: explicit code, else HTTP status, else class name."""
+    """Short code for an exception: explicit code, else HTTP status, else class name.
+
+    errors[].code reaches clients like errors[].detail, so only a query_guard.safe_code (a
+    number, or a word of letters and _ . - that redact() leaves alone) is returned as
+    given: an unsafe explicit code falls back to the HTTP status, then the class name
+    (2026-12-01). The 3-digit search below can only ever return a 4xx / 5xx number."""
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     if code:
-        return str(code)
+        for value in (code, getattr(exc, "status_code", None)):
+            safe = query_guard.safe_code(value)
+            if safe:
+                return safe
+        return query_guard.safe_token(exc.__class__.__name__) or "Error"
     m = re.search(r"\b([4-5]\d{2})\b", str(exc))
     return m.group(1) if m else exc.__class__.__name__
 
@@ -278,6 +287,16 @@ class _GeminiBackend:
         return response.text
 
 
+def _host_kind(url: str) -> str:
+    """Where `url` points, as a fixed label: an error message must not name the host."""
+    low = (url or "").strip().lower()
+    if not low:
+        return "unset"
+    if re.match(r"https?://adb-\d+\.", low):
+        return "a workspace URL (adb-<id>)"
+    return "another Databricks host" if "databricks" in low else "not Databricks"
+
+
 def _databricks_token_provider():
     """api_key callable for OPENAI_AUTH=databricks; openai calls it before every request.
 
@@ -293,11 +312,16 @@ def _databricks_token_provider():
 
     sdk = _workspace_client().config
     host = (sdk.host or "").rstrip("/").lower()
+    base = (cfg.OPENAI_BASE_URL or "").rstrip("/").lower()
     if not host or not (cfg.OPENAI_BASE_URL or "").lower().startswith(host + "/"):
-        # cfg's DEFAULT base URL is Groq: never hand a workspace token to another host
-        raise LLMError("OPENAI_AUTH=databricks needs OPENAI_BASE_URL on the workspace host "
-                       f"({host or 'unknown'}), e.g. {host or 'https://<host>'}/ai-gateway/mlflow/v1 "
-                       "(Unity Gateway) or /serving-endpoints (pay-per-token).")
+        # cfg's DEFAULT base URL is Groq: never hand a workspace token to another host.
+        # Fixed labels, never the hosts: this reaches /healthz, the log and errors[]
+        # (safety.md), and the regional-vs-workspace host is what an operator needs here
+        # (Unity Gateway answers only on the workspace URL, 2026-11-13)
+        where = "the SDK host, no path" if host and base == host else _host_kind(base)
+        raise LLMError("OPENAI_AUTH=databricks: OPENAI_BASE_URL must be the SDK host + "
+                       "/ai-gateway/mlflow/v1 or + /serving-endpoints (SDK host: "
+                       f"{_host_kind(host)}; OPENAI_BASE_URL: {where}).")
 
     def token() -> str:
         return sdk.authenticate()["Authorization"].split(" ", 1)[1]

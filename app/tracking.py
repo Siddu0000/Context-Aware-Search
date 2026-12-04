@@ -16,6 +16,7 @@ import warnings
 from contextlib import ExitStack, contextmanager
 
 import app.config as cfg
+from app import query_guard
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,12 @@ def _set_experiment(mlflow) -> None:
         mlflow.set_experiment(cfg.MLFLOW_EXPERIMENT)
 
 
+def _why(e: Exception) -> str:
+    """An MLflow failure for a log line: query_guard.error_label, never %r (on Databricks
+    the message can carry the workspace URL or a user's email path; safety.md)."""
+    return query_guard.error_label(e)
+
+
 def _safe_key(key: str) -> str:
     # MLflow keys allow only [/\w.\- ]; "P@10" would raise and drop the metric
     return re.sub(r"[^/\w.\- ]", "_", str(key).replace("@", "_at_"))
@@ -60,9 +67,11 @@ def enable_autolog() -> bool:
         _set_experiment(mlflow)
         mlflow.openai.autolog()
         _autolog_on = True
-        logger.info("MLflow OpenAI autolog on (experiment=%s).", cfg.MLFLOW_EXPERIMENT)
+        # redacted: a notebook's experiment is /Users/<the user's email>/cas-evals
+        logger.info("MLflow OpenAI autolog on (experiment=%s).",
+                    query_guard.redact(cfg.MLFLOW_EXPERIMENT))
     except Exception as e:  # noqa: BLE001 -- never let tracking take the service down
-        logger.warning("MLflow autolog failed (%r); continuing untracked.", e)
+        logger.warning("MLflow autolog failed (%s); continuing untracked.", _why(e))
     return _autolog_on
 
 
@@ -78,7 +87,7 @@ def request_span(name: str, attributes: dict | None = None):
                     mlflow.start_span(name=name, attributes=attributes or {})
                 )
             except Exception as e:  # noqa: BLE001
-                logger.debug("MLflow span start failed (%r).", e)
+                logger.debug("MLflow span start failed (%s).", _why(e))
         yield span
 
 
@@ -88,7 +97,7 @@ def set_span_attributes(span, attributes: dict) -> None:
     try:
         span.set_attributes(attributes)
     except Exception as e:  # noqa: BLE001
-        logger.debug("MLflow span attributes failed (%r).", e)
+        logger.debug("MLflow span attributes failed (%s).", _why(e))
 
 
 class _Run:
@@ -119,7 +128,7 @@ class _Run:
             if artifact:
                 mlflow.log_artifact(str(artifact))
         except Exception as e:  # noqa: BLE001 -- the CSV is still written either way
-            logger.warning("MLflow eval logging failed (%r).", e)
+            logger.warning("MLflow eval logging failed (%s).", _why(e))
 
 
 @contextmanager
@@ -132,7 +141,7 @@ def eval_run(run_name: str):
             _set_experiment(mlflow)
             run = mlflow.start_run(run_name=run_name)
         except Exception as e:  # noqa: BLE001
-            logger.warning("MLflow start_run failed (%r); eval runs untracked.", e)
+            logger.warning("MLflow start_run failed (%s); eval runs untracked.", _why(e))
             run = None
     if run is None:
         yield _Run()
@@ -145,4 +154,4 @@ def eval_run(run_name: str):
         try:
             mlflow.end_run(status="FINISHED" if ok else "FAILED")
         except Exception as e:  # noqa: BLE001
-            logger.debug("MLflow end_run failed (%r).", e)
+            logger.debug("MLflow end_run failed (%s).", _why(e))

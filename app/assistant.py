@@ -216,8 +216,8 @@ def interpret(
         detail = query_guard.error_detail(e)
         if errors is not None:
             errors.append({"stage": "assistant", "code": error_code(e), "detail": detail})
-        logger.warning("Assistant interpret failed (%s: %s); searching literally.",
-                       type(e).__name__, detail)
+        logger.warning("Assistant interpret failed (%s); searching literally.",
+                       query_guard.error_label(e, detail))
         return {
             "action": "search",
             # Relationship to prior turns is unverified: never inherit it silently

@@ -13,9 +13,10 @@ headphones, "women's watch"), and the asks where DEVICE_ROLE_RANKING must do not
 (an accessory ask "watch winder" / "headphone pads", an owner need "stop my laptop
 from overheating", "airtag" with no device in the catalog). Watches sit in Fashion AND
 Electronics, so whether the device gate acts can differ between gte-large-en and the
-local gte-small: read core_top4 / core_top12 / first_core (a gate that dropped the ask
-logs "Device-role ranking: device ask dropped (minority_pool | no_core_rows)"; the CSV
-has no column for it). 04-06 score the reranker's own list and
+local gte-small: read core_top4 / core_top12 / first_core and, since 2026-12-01, the
+device_gate column (app.main's "Device-role ranking:" line: acted:normal / acted:drifted /
+dropped:minority_pool / dropped:no_core_rows; topped_up = the catalog top-up's rows).
+04-06 score the reranker's own list and
 cannot see main.py's ordering, which is where the demo complaint lived. The demo ran
 on the App (gte-large-en + Qwen) while the diagnosis traces are local (gte-small +
 gpt-oss), so this is the run that measures what the stakeholder saw.
@@ -52,6 +53,22 @@ Usage in a notebook:
     run()                                             # off + on, 1 repeat, rerank on
     run(repeats=3)                                    # the stakeholder before/after
     run(relevance="data/eval_queries_context.json")   # served-page P@4 / P@12, context set
+    csv_path, rows, verdict = precall()               # BEFORE EVERY REVIEW CALL (below)
+
+precall() (2026-12-01; the Nov 26 review: "all these checks you should be doing before we
+come to the call") = run(mode="on", repeats=2, queries="data/review_queries.json"): the
+six Nov 19 review queries (F5, F7, G1, G5, E2, E6), the Oct 27 meeting queries (the watch
+gift, "black dress", "power bank for camping") and two do-no-harm guards, 11 rows, scored
+by eval/score_review_queries.py against data/review_queries_meta.json (pages 1 and 2,
+the device gate, exclusions, meal plans, repeats), plus Keyword Search on the same
+queries (0 LLM; the first call builds the keyword engine, ~50 s on the laptop), a
+config parity block to set beside the App's "Effective config:" log line and the eyeball
+strip (F7's 24 cards with their pictures: a floral print only the image shows). It
+prints one VERDICT: READY / NOT READY / INCOMPLETE line (INCOMPLETE: nothing failed, but
+the keyword check raised). Cost, ESTIMATED: 22 runs x 2 LLM calls (up to 4 under
+the one-retry rule) = 44-88 calls, ~77-121K tokens, ~4-6 min of LLM time. A PASS samples
+the model fresh (memo off); the App replays its memo, so look at each review query once in
+the App afterwards (eval/score_review_queries.py's docstring says how to purge one).
 """
 
 import sys
@@ -93,3 +110,31 @@ def run(mode="both", repeats=1, rerank=True, queries=None, relevance=None):
     tag = f"databricks_gte_large_{cfg.VS_QUERY_MODE}"
     return page_eval.run(mode=mode, repeats=repeats, rerank=rerank, queries=queries,
                          relevance=relevance, out_dir=run_eval.EVAL_RESULTS_DIR, tag=tag)
+
+
+REVIEW_QUERIES = "data/review_queries.json"
+
+
+def precall(repeats=2, rerank=True, _run=run):
+    """The pre-call review check (module docstring): run() on data/review_queries.json in
+    mode "on", then the verdict with the keyword check and the config parity block, and
+    the eyeball strip (F7's cards of pages 1-2 with their pictures) through the notebook's
+    displayHTML. Returns (csv_path, rows, verdict); verdict["state"] is READY, NOT READY
+    or INCOMPLETE (the keyword check raised: its exception type is printed, the AI-search
+    verdict is kept), verdict["ready"] is True for READY only, and verdict["fail"] /
+    ["known"] list the failing / known-residual row ids. `_run` is THIS file's run(),
+    bound when the cell runs: 08 and 12 define a run() of their own in the same notebook."""
+    from eval import score_review_queries as srq
+
+    csv_path, rows = _run(mode="on", repeats=repeats, rerank=rerank, queries=REVIEW_QUERIES)
+    report = srq.score(rows)
+    keyword, config = srq.app_checks()
+    print(srq.render(report, keyword=keyword, parity=config))
+    strip = srq.eyeball_html(report)
+    show = globals().get("displayHTML")
+    if strip and callable(show):
+        show(strip)
+    elif strip:
+        print("(eyeball strip: no displayHTML here; srq.eyeball_html(srq.score(rows)) "
+              "returns its HTML)")
+    return csv_path, rows, srq.verdict(report, keyword)

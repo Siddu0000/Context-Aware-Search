@@ -139,14 +139,24 @@ AD_ASIN = "B00006"          # Black Cocktail Dress carries an ad
 # Automatic Watch Winder carries a higher bid: the watch gift must keep it organic
 WINDER_AD_ASIN = "B00020"
 WATCH_QUERY = "gift for a vintage watch collector"
+# A meal ask (2026-12-01, MEAL_PLANS_ENABLED): RECIPE_MEALS_PROMPT, its reply's meals become
+# the page's meal_plan, and the plan must be as stable as the page
+MEAL_QUERY = "ingredients for three different breakfasts"
 QUERIES = ("summer dress", "black dress", "ingredients to make pancakes", "home office setup",
-           WATCH_QUERY)
+           WATCH_QUERY, MEAL_QUERY)
 INTENTS = {
     "summer dress": ["summer dress", "linen dress", "floral maxi dress"],
     "black dress": ["black cocktail dress", "black maxi dress", "little black dress"],
     "ingredients to make pancakes": ["flour", "eggs", "milk", "butter", "maple syrup"],
     "home office setup": ["monitor", "wireless keyboard", "wireless mouse", "webcam"],
     WATCH_QUERY: ["vintage watch", "watch box", "watch winder"],
+}
+MEALS = {
+    MEAL_QUERY: [
+        {"name": "Pancakes", "ingredients": ["flour", "eggs", "milk", "butter", "maple syrup"]},
+        {"name": "Scrambled eggs", "ingredients": ["eggs", "butter", "milk"]},
+        {"name": "Pancake mix waffles", "ingredients": ["pancake mix", "milk", "maple syrup"]},
+    ],
 }
 
 
@@ -223,6 +233,11 @@ class FakeLLM:
         if kind == "cross_sell":
             return json.dumps({"complementary": ["leather belt", "sun hat"]})
         query = _query_of(prompt)
+        meals = MEALS.get(" ".join(query.casefold().split()))
+        if meals is not None:
+            # the meal plan reply; its search_terms list every ingredient once
+            terms = list(dict.fromkeys(t for m in meals for t in m["ingredients"]))
+            return json.dumps({"search_terms": terms, "meals": meals, "constraints": []})
         terms = INTENTS.get(" ".join(query.casefold().split()), [query])
         return json.dumps({"search_terms": terms, "bundle_type": None, "constraints": []})
 
@@ -257,7 +272,8 @@ def det_env(memo=False, memo_dir=None):
                                "SPONSORED_ENABLED": True, "VARIANT_COLLAPSE": True,
                                "TYPE_AWARE_RANKING": True, "DEVICE_ROLE_RANKING": True,
                                "SPONSORED_MIN_RERANK_SCORE": 40.0,
-                               "RECOMMEND_USE_LLM": True, "SEARCH_TEXT_COMPACT": False}), \
+                               "RECOMMEND_USE_LLM": True, "SEARCH_TEXT_COMPACT": False,
+                               "MEAL_PLANS_ENABLED": True}), \
                     patched(S, {"embed_text": fake_embed}), \
                     patched(main, {"MIN_RESULT_RELEVANCE": 0.0,
                                    "sponsored_map": lambda: dict(ads)}), \
@@ -317,7 +333,13 @@ def test_two_cold_passes_serve_identical_pages():
     assert any(len(v) > 1 for v in flat["variants1"]), flat["variants1"]
     assert any(a["black dress"]["sponsored1"]), a["black dress"]["sponsored1"]
     assert a["ingredients to make pancakes"]["bundle_type"] == "recipe"
+    assert a["ingredients to make pancakes"]["meal_plan"] is None
     assert a["home office setup"]["bundle_type"] == "setup"
+    # the meal ask's plan: three meals, the shared ingredients, every slot on page 1
+    plan = a[MEAL_QUERY]["meal_plan"]
+    assert a[MEAL_QUERY]["bundle_type"] == "recipe" and len(plan["meals"]) == 3, plan
+    assert {s["term"] for s in plan["shared"]} == {"eggs", "milk", "butter", "maple syrup"}
+    assert a[MEAL_QUERY]["page2"] == [] and len(a[MEAL_QUERY]["page1"]) == 6
     assert a["summer dress"]["product"]["cross_sell"]
     assert a["summer dress"]["sort_price_asc"] != a["summer dress"]["page1"]
 

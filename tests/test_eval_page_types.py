@@ -29,6 +29,140 @@ def test_memo_replays_outputs_and_errors_by_window_and_constraints():
     ept._selftest_memo()
 
 
+def test_review_columns_rulers_and_log_capture():
+    ept._selftest_review_columns()
+
+
+# The columns before 2026-12-01, in order: the pre-call check's columns were added around
+# them, and a CSV reader of an older run must find every one of these unchanged
+_COLUMNS_1119 = [
+    "arm", "knob", "outfit_bundles", "row_text_case", "search_text", "rejects_after_tail",
+    "variant_collapse", "device_role_ranking", "prompts_sha", "repeat", "group", "query",
+    "requested", "bundle_expected", "bundle_type", "bundle_ok", "no_match", "n_results",
+    "types_page", "mismatch_top4", "mismatch_top12", "first_mismatch", "unknown_top12",
+    "context_fit_top4", "context_fit_top12", "vertical_top4", "vertical_top12",
+    "wrong_gender_top4", "wrong_gender_top12", "P@4", "P@12", "core_top4", "core_top12",
+    "first_core", "match_weak", "garment_slots_first", "first_non_garment_slot",
+    "mixed_gender", "slot_intent_types", "intents_bad", "intents_good", "items_bad",
+    "items_good", "n_sponsored", "rerank_succeeded", "intents", "constraints", "fell_back",
+    "partial", "memo", "llm_memo", "memo_hits", "llm_calls", "tokens_total", "ms_translate",
+    "ms_retrieve", "ms_rerank", "ms_total",
+]
+_COLUMNS_1201 = ["meal_plans", "total_results", "p2_llm_calls", "context_fit_top24",
+                 "items_bad_top24", "vertical_top24", "core_top24", "judged_top12",
+                 "judged_top24",
+                 "dup_exact_top24", "head_repeat_top12", "head_repeat_key", "device_gate",
+                 "topped_up", "excluded_rows", "n_meals", "meals_shared", "meals_empty",
+                 "images_top24", "titles_top24"]
+
+
+def test_columns_keep_the_old_ones_in_order_and_add_the_review_check():
+    assert [c for c in ept.COLUMNS if c in _COLUMNS_1119] == _COLUMNS_1119
+    assert sorted(set(ept.COLUMNS) - set(_COLUMNS_1119)) == sorted(_COLUMNS_1201)
+    assert len(ept.COLUMNS) == len(set(ept.COLUMNS))
+    # the knob sits with the other knobs; the long text column last
+    assert ept.COLUMNS.index("meal_plans") == ept.COLUMNS.index("device_role_ranking") + 1
+    assert ept.COLUMNS[-1] == "titles_top24"
+
+
+def test_page_two_is_fetched_as_a_follow_up_and_its_calls_counted():
+    """_run_one's page 2: page=2 and follow_up=True on top of page 1's kwargs, outside
+    page 1's usage scope (llm_calls, memo and latencies read page 1 only); a page 2 that
+    raises is reported in the row, never raised."""
+    import types
+
+    spec = ept.prepare({"query": "black dress", "types": ["apparel"],
+                        "context_any_of": ["black"]})
+    calls = []
+    memo = types.SimpleNamespace(reused=set())
+
+    def search(**kw):
+        calls.append(kw)
+        page = kw.get("page", 1)
+        if page == 2 and kw.get("explode"):
+            raise RuntimeError("boom")
+        # page 1: --mode both replayed its translation; page 2 (when asked to) re-ran the
+        # pipeline and the replay answered its rerank: one call page 2 should not make
+        if page == 1:
+            memo.reused.add("translate")
+        elif kw.get("rerun"):
+            memo.reused.add("rerank")
+        return {"results": [{"Product_title": f"Black Dress {page}-{i}", "rerank_score": 80}
+                            for i in range(12 if page == 1 else 3)],
+                "bundle_type": None, "total_results": 15, "rerank_succeeded": True}
+
+    served = types.SimpleNamespace(search=search)
+    row = ept._run_one(served, spec, "on", None, 1,
+                       {"top_k": 12, "page": 1, "follow_up": False}, memo, None)
+    assert [(c["page"], c["follow_up"]) for c in calls] == [(1, False), (2, True)], calls
+    assert (row["memo"], row["ms_total"], row["llm_calls"]) == ("translate", "", 0), row
+    assert memo.reused == {"translate"}                    # page 2 left it as it was
+    assert (row["p2_llm_calls"], row["total_results"], row["judged_top24"],
+            row["context_fit_top24"], row["dup_exact_top24"]) == (0, 15, 1.0, 1.0, 0), row
+    assert len(row["titles_top24"].split(ept.TITLE_SEP)) == 15
+    assert row["device_gate"] in ("none", "") and row["excluded_rows"] == ""
+    row = ept._run_one(served, spec, "on", None, 1, {"top_k": 12, "rerun": True}, memo, None)
+    assert row["p2_llm_calls"] == 1 and row["memo"] == "translate", row
+    assert memo.reused == {"translate"}
+    row = ept._run_one(served, spec, "on", None, 1, {"top_k": 12, "explode": True}, memo, None)
+    assert row["p2_llm_calls"] == "error:RuntimeError" and row["judged_top24"] == 1.0, row
+
+
+def test_no_page_two_when_page_one_raised():
+    """A page 1 that raised has nothing to page: no page-2 call, no two-page columns, the
+    failure recorded as a fallen-back search."""
+    import types
+
+    spec = ept.prepare({"query": "black dress", "types": ["apparel"]})
+    calls = []
+
+    def search(**kw):
+        calls.append(kw.get("page", 1))
+        raise RuntimeError("page 1 failed")
+
+    row = ept._run_one(types.SimpleNamespace(search=search), spec, "on", None, 1,
+                       {"top_k": 12, "page": 1}, types.SimpleNamespace(reused=set()), None)
+    assert calls == [1], calls
+    assert row["fell_back"] == "search" and "p2_llm_calls" not in row, row
+    assert "dup_exact_top24" not in row and "titles_top24" not in row, row
+    assert row["device_gate"] == "none" and row["excluded_rows"] == "", row
+
+
+def test_a_meal_plan_page_served_whole_is_read_to_its_last_slot():
+    """main.py serves a meal plan whole on page 1 (more cards than the page size, page 2
+    empty): the top24 rulers read slot 13 on, where meal_plan.order puts the last meal's
+    own ingredients; a named meal with no product is counted apart."""
+    import types
+
+    spec = ept.prepare({"query": "three meals", "bundle": "recipe",
+                        "vertical_in": ["grocery"],
+                        "component_bad": r"\bfrozen (meals?|dinners?)\b"})
+    slots = [{"Product_title": f"Pantry Staple {i}", "bsns_vrtcl_name": "Grocery",
+              "img_url": f"https://img/{i}.jpg", "source_intent": f"item {i}"}
+             for i in range(15)]
+    slots[14] = {"Product_title": "Banquet Frozen Dinner Salisbury Steak",
+                 "bsns_vrtcl_name": "Grocery", "img_url": "https://img/2.jpg",
+                 "source_intent": "item 14"}
+    plan = {"meals": [{"name": "a", "ingredients": ["item 0"], "missing": []},
+                      {"name": "b", "ingredients": ["item 14"], "missing": []},
+                      {"name": "c", "ingredients": ["tofu"], "missing": ["tofu"]}],
+            "shared": []}
+
+    def search(**kw):
+        page = kw.get("page", 1)
+        return {"results": slots if page == 1 else [], "bundle_type": "recipe",
+                "total_results": 15, "total_pages": 1, "rerank_succeeded": True,
+                "meal_plan": plan}
+
+    row = ept._run_one(types.SimpleNamespace(search=search), spec, "on", None, 1,
+                       {"top_k": 12, "page": 1}, types.SimpleNamespace(reused=set()), None)
+    assert (row["n_results"], row["items_bad"], row["vertical_top12"]) == (12, 0, 1.0), row
+    assert (row["items_bad_top24"], row["dup_exact_top24"], row["vertical_top24"]) == \
+        (1, 1, 1.0), row
+    assert len(row["titles_top24"].split(ept.TITLE_SEP)) == 15
+    assert (row["n_meals"], row["meals_empty"], row["p2_llm_calls"]) == (2, 1, 0), row
+
+
 def test_app_path_run_with_fakes():
     ept._selftest_run()
 

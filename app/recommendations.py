@@ -86,8 +86,8 @@ def _complementary_phrases(
         detail = query_guard.error_detail(e)
         if errors is not None:
             errors.append({"stage": "cross_sell", "code": error_code(e), "detail": detail})
-        logger.warning("Complementary-phrase LLM call failed (%s: %s).",
-                       type(e).__name__, detail)
+        logger.warning("Complementary-phrase LLM call failed (%s).",
+                       query_guard.error_label(e, detail))
         return []
     # Each phrase is shown on a card ("Goes with your search — <phrase>", rendered as
     # markdown) and searched: screened like the translator's intents, so an obeyed
@@ -301,6 +301,6 @@ def recommend(
     except Exception as e:
         detail = query_guard.error_detail(e)
         errors.append({"stage": "recommend", "code": error_code(e), "detail": detail})
-        logger.warning("recommend() failed (%s: %s); returning empty.",
-                       type(e).__name__, detail)
+        logger.warning("recommend() failed (%s); returning empty.",
+                       query_guard.error_label(e, detail))
         return empty

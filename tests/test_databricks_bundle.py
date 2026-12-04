@@ -33,7 +33,7 @@ Pinned here (Oct 27 spec, unit A4; the parity checklist's T1-T6):
 - vs_shim.patch_eval_harness(memo=False) turns the memo off and prints it; 00's new
   rows (pandas / numpy vs the App, the memo volume's dry write).
 - Phase C (unit D, 2026-10-27): 08_llm_smoke run end to end against a cooperative fake
-  model behind the real llm_client.generate_json -- 43 provider calls, every one with
+  model behind the real llm_client.generate_json -- 44 provider calls, every one with
   the memo OFF, the notebook's LLM_MEMO restored, a memo hit FAILs its row (a broken
   switch is caught) -- its gift / laptop translator rows and its device-gift rerank row
   (the window /search sends: search._annotate_types, main._with_role_fields, the gate,
@@ -1528,7 +1528,7 @@ def test_preflight_runs_the_new_rows():
 NB08 = ROOT / "databricks" / "08_llm_smoke.py"
 NB10 = ROOT / "databricks" / "10_page_eval.py"
 NB12 = ROOT / "databricks" / "12_determinism.py"
-SMOKE_CALLS = 43   # 08's provider calls against a cooperative model: its docstring's Cost
+SMOKE_CALLS = 44   # 08's provider calls against a cooperative model: its docstring's Cost
 DEVICE_ROW = "device gift (watch collector)"
 
 
@@ -1619,6 +1619,19 @@ class _SmokeModel:
             if prompt.startswith(translator.HYBRID_PROMPT):
                 return {"hypothetical_listing": "Breathable cotton blouse for humid weather.",
                         "search_terms": ["breathable cotton top", "linen blouse"]}
+            if prompt.startswith(translator.RECIPE_MEALS_PROMPT):
+                # 2026-12-01: 08's meal-plan row; eggs, onion and rice do double duty
+                return {"search_terms": ["chicken thighs", "jasmine rice", "eggs",
+                                         "frozen peas", "yellow onion", "black beans",
+                                         "flour tortillas"],
+                        "meals": [{"name": "Chicken fried rice",
+                                   "ingredients": ["chicken thighs", "jasmine rice", "eggs",
+                                                   "frozen peas", "yellow onion"]},
+                                  {"name": "Black bean burritos",
+                                   "ingredients": ["black beans", "flour tortillas",
+                                                   "jasmine rice", "yellow onion"]},
+                                  {"name": "Veggie omelette",
+                                   "ingredients": ["eggs", "yellow onion", "frozen peas"]}]}
             if prompt.startswith(translator.RECIPE_PROMPT):
                 return {"search_terms": ["all-purpose flour", "eggs", "whole milk",
                                          "baking powder", "unsalted butter"]}
@@ -1699,7 +1712,7 @@ def _smoke_files(memo_dir):
 
 
 def test_smoke_08_runs_every_check_with_the_memo_off():
-    """run() end to end on a cooperative model: the 43 calls its docstring counts, every
+    """run() end to end on a cooperative model: the 44 calls its docstring counts, every
     one made with LLM_MEMO off although the notebook had it on, nothing stored, the
     params row and the result say so, and the notebook's value comes back -- also when
     a check raises."""
@@ -1724,7 +1737,8 @@ def test_smoke_08_runs_every_check_with_the_memo_off():
     assert f"Cost: {SMOKE_CALLS} LLM calls" in src       # the docstring follows the code
     # The new rows exist, under their areas
     for area, name in (("translator", "gift: vintage watch collector"),
-                       ("translator", "device: laptop for college"), ("reranker", DEVICE_ROW)):
+                       ("translator", "device: laptop for college"),
+                       ("translator", "meal plan: three easy dinners"), ("reranker", DEVICE_ROW)):
         assert _row(result["checks"], name)["area"] == area
 
     # A check that raises past _check still gives the notebook its memo back

@@ -6,6 +6,7 @@ import requests
 import streamlit as st
 
 from ui_common import (
+    MEAL_PLAN_UI,
     SCOPES,
     apply_scroll,
     bundle_ui,
@@ -17,10 +18,13 @@ from ui_common import (
     inject_css,
     masthead,
     match_is_weak,
+    meal_plan_blurb,
+    meal_plan_view,
     ns,
     pagination,
     params_signature,
     render_detail_page,
+    render_meal_plan,
     render_product_grid,
     request_scroll,
     reset_filters,
@@ -283,11 +287,20 @@ def _render_results_column(data):
     # bundle_type is recipe | outfit | setup | None (one card per component)
     bundle_type = data.get("bundle_type")
     bui = bundle_ui(bundle_type)
+    # A recipe bundle the API planned as meals (2026-12-01): sections, not one list
+    plan = meal_plan_view(data.get("meal_plan")) if bundle_type == "recipe" else None
 
-    st.html(heading_html(bui["heading"] if bui else "Results"))
-    if bui:
-        st.caption(bui["blurb"])
-    _render_intents(data.get("interpreted_as", []))
+    if plan:
+        st.html(heading_html(MEAL_PLAN_UI["heading"]))
+        st.caption(meal_plan_blurb(plan, results))
+        if show_debug:
+            # The overview below names every ingredient: the intents are a dev detail
+            _render_intents(data.get("interpreted_as", []))
+    else:
+        st.html(heading_html(bui["heading"] if bui else "Results"))
+        if bui:
+            st.caption(bui["blurb"])
+        _render_intents(data.get("interpreted_as", []))
     constraints = data.get("constraints") or []
     if constraints:
         # Model-written values: escaped, so a link or "$" in one renders as plain text
@@ -306,6 +319,8 @@ def _render_results_column(data):
         return
 
     # "Related items" on every card only where the product page shows suggestions
+    if plan and render_meal_plan(results, data.get("meal_plan"), related=show_recs):
+        return   # one page: the API serves a plan whole, so there is no pager
     render_product_grid(results, bundle_type=bundle_type, related=show_recs)
     pagination(data.get("page", 1), data.get("total_pages", 1))
 

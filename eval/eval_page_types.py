@@ -30,6 +30,22 @@ core (2026-10-27: a device family of app/device_role.FAMILIES -- the share of th
 top 12 that IS that device, by device_role.is_core on catalog_taxonomy's columns, derived
 from the title when a row lacks them, so a pre-change worktree is scored the same way).
 
+Since 2026-12-01 (the pre-call review check: data/review_queries.json, scored against its
+pass bars by eval/score_review_queries.py) every run also fetches PAGE 2 the way the UI
+does (follow_up=True, so from page_cache with 0 LLM calls: p2_llm_calls must be 0) and
+records, with no LLM call: context_fit_top24 / items_bad_top24 / vertical_top24 (the same
+rulers on pages 1+2: "top24" = the cards of pages 1 and 2 as served, every card of a page 1
+served whole -- a meal plan -- included), core_top24 (core_top12's share over pages 1+2, a
+`core` row's flat page: the device must hold page 2 too), judged_top12 / judged_top24
+(share of cards the reranker scored), dup_exact_top24 (cards repeating an earlier card's
+title or image),
+head_repeat_top12 / head_repeat_key (the most page-1 cards of one product family,
+head_key), device_gate / topped_up (the device ask's gate, from app.main's "Device-role
+ranking:" line), excluded_rows (from its "Exclusions:" line), total_results, n_meals /
+meals_shared / meals_empty (the meals feature's `meal_plan`; blank without the field),
+meal_plans (MEAL_PLANS_ENABLED), images_top24 (https image URLs, for the pre-call check's
+eyeball strip) and titles_top24.
+
 It ALSO runs on the pre-change code (a HEAD worktree with only this file, its JSON
 and app/product_type.py copied in): rows without `product_type` are typed here with
 classify_title, and cfg.TYPE_AWARE_RANKING is touched only when it exists (absent,
@@ -53,6 +69,8 @@ Usage:
     python -m eval.eval_page_types                          # --mode both, 1 repeat
     python -m eval.eval_page_types --mode off --repeats 3
     python -m eval.eval_page_types --relevance data/eval_queries_context.json
+    python -m eval.eval_page_types --mode on --repeats 2 --queries data/review_queries.json
+                                   # the pre-call check's run: eval/score_review_queries.py
     python -m eval.eval_page_types --selftest               # offline: fakes, no LLM
 On Databricks: databricks/10_page_eval.py.
 """
@@ -67,6 +85,7 @@ import logging
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -95,7 +114,8 @@ _ABSENT = object()
 COLUMNS = [
     "arm", "knob", "outfit_bundles", "row_text_case", "search_text", "rejects_after_tail",
     "variant_collapse",
-    "device_role_ranking", "prompts_sha", "repeat", "group", "query", "requested",
+    "device_role_ranking", "meal_plans", "prompts_sha", "repeat", "group", "query",
+    "requested",
     "bundle_expected", "bundle_type", "bundle_ok", "no_match", "n_results", "types_page",
     "mismatch_top4", "mismatch_top12", "first_mismatch", "unknown_top12",
     "context_fit_top4", "context_fit_top12", "vertical_top4", "vertical_top12",
@@ -103,9 +123,17 @@ COLUMNS = [
     "core_top4", "core_top12", "first_core", "match_weak",
     "garment_slots_first", "first_non_garment_slot", "mixed_gender", "slot_intent_types",
     "intents_bad", "intents_good", "items_bad", "items_good",
+    # 2026-12-01, the pre-call review check (eval/score_review_queries.py): pages 1+2 and
+    # what app.main logged for page 1, all 0 LLM (_review_columns)
+    "total_results", "p2_llm_calls", "context_fit_top24", "items_bad_top24",
+    "vertical_top24", "core_top24", "judged_top12", "judged_top24", "dup_exact_top24",
+    "head_repeat_top12",
+    "head_repeat_key", "device_gate", "topped_up", "excluded_rows", "n_meals",
+    "meals_shared", "meals_empty",
     "n_sponsored", "rerank_succeeded", "intents", "constraints",
     "fell_back", "partial", "memo", "llm_memo", "memo_hits",
     "llm_calls", "tokens_total", "ms_translate", "ms_retrieve", "ms_rerank", "ms_total",
+    "images_top24", "titles_top24",
 ]
 
 
@@ -312,6 +340,18 @@ def expected_bundles(spec: QuerySpec) -> tuple:
     return spec.bundles
 
 
+def _fit_flags(spec: QuerySpec, titles) -> list:
+    """[the title fits the context]: none of context_none_of, one of context_any_of."""
+    return [(spec.none_re is None or not spec.none_re.search(t))
+            and (spec.any_re is None or bool(spec.any_re.search(t))) for t in titles]
+
+
+def _vertical_flags(spec: QuerySpec, results) -> list:
+    """[the row's vertical is one of vertical_in and none of vertical_not]."""
+    return [(not spec.vertical_in or _vertical(r) in spec.vertical_in)
+            and _vertical(r) not in spec.vertical_not for r in results]
+
+
 def page_metrics(spec: QuerySpec, payload: dict, relevant=None) -> dict:
     """Score one served page. Flat-page type metrics only for a flat page with
     expected types; outfit metrics only for an outfit; the rest wherever their spec
@@ -339,13 +379,9 @@ def page_metrics(spec: QuerySpec, payload: dict, relevant=None) -> dict:
         m["first_mismatch"] = miss.index(True) + 1 if True in miss else 0
         m["unknown_top12"] = _share(row_type(r) == "unknown" for r in results)
     if spec.none_re or spec.any_re:
-        fit = [(spec.none_re is None or not spec.none_re.search(t))
-               and (spec.any_re is None or bool(spec.any_re.search(t))) for t in titles]
-        m["context_fit_top4"], m["context_fit_top12"] = _top(fit)
+        m["context_fit_top4"], m["context_fit_top12"] = _top(_fit_flags(spec, titles))
     if spec.vertical_in or spec.vertical_not:
-        ok = [(not spec.vertical_in or _vertical(r) in spec.vertical_in)
-              and _vertical(r) not in spec.vertical_not for r in results]
-        m["vertical_top4"], m["vertical_top12"] = _top(ok)
+        m["vertical_top4"], m["vertical_top12"] = _top(_vertical_flags(spec, results))
     if spec.gender:
         wrong = "men" if spec.gender == "women" else "women"
         m["wrong_gender_top4"], m["wrong_gender_top12"] = _top(
@@ -386,6 +422,343 @@ def error_labels(errors) -> tuple:
     fell = [str(e.get("stage")) for e in errors if e.get("code") != "partial"]
     part = [f"{e.get('stage')}:partial" for e in errors if e.get("code") == "partial"]
     return ";".join(fell), ";".join(part)
+
+
+# ------------------------------------------------------------------ pages 1+2 (2026-12-01)
+# The pre-call review check (eval/score_review_queries.py over data/review_queries.json;
+# the Nov 26 review: "all these checks you should be doing before we come to the call").
+# All 0 LLM: page 2 is fetched as the UI fetches it (follow_up=True: from page_cache, or a
+# fallen-back page's degraded store), the rest reads the two pages and the INFO lines
+# app.main logged for page 1 (counts and fixed flags only: safety.md).
+TITLE_SEP = " || "
+TITLE_CHARS = 80
+# The product-family ruler (2026-12-01): over 20 pages built without an LLM (11 BM25
+# pages, 9 raw retrieval heads) one family took <= 3 of 12 cards everywhere but the two
+# Nov 26 complaint pages (E6 keyword 6, G5 keyword 7), hence the bars' max 3
+_HEAD_CUT_RE = re.compile(r"\s[|]\s|\s-\s|,|\bwith\b|\bbundle\b|\bfor\b")
+_HEAD_DROP = frozenset({"all", "new", "the", "latest", "brand", "2022", "2023", "release"})
+# Who a garment is for is no product family: "ROMWE Women's Floral Wrap Dress" and "ROMWE
+# Women's Solid Midi Dress" are two ROMWE dresses, not one family (the key read 'romwe
+# women s' for 223 catalog dresses before this was dropped)
+_HEAD_PEOPLE_RE = re.compile(r"\b(?:womens|women|woman|mens|men|ladies|girls?|boys?|kids?|"
+                             r"juniors?|unisex|toddlers?)(?:['’]s)?\b")
+_HEAD_TOKENS = 3
+# An image URL the eyeball strip may show: https, no quote, space, angle bracket, pipe or
+# control character (the rule of ui_common.safe_img; anything else is written as '')
+_SAFE_IMG_RE = re.compile(r"https://[^\s\"'<>|\\\x00-\x1f\x7f]+")
+# app/main.py _log_device_decision / _without_excluded, read by device_gate and
+# excluded_rows (tests/test_score_review_queries.py pins them against main.py's own lines)
+_GATE_ACTED_RE = re.compile(r"Device-role ranking: device ask acted \(path=(\w+), "
+                            r"core_pool=(\d+), topped_up=(\d+), core_window=(\d+)\)")
+_GATE_DROPPED_RE = re.compile(r"Device-role ranking: device ask dropped \((\w+), "
+                              r"core_pool=(\d+), read_in=(\d+)\)")
+_EXCL_DROPPED_RE = re.compile(r"Exclusions: (\d+) of (\d+) pool rows dropped")
+_EXCL_ALL_RE = re.compile(r"Exclusions: every one of (\d+) pool rows matched")
+
+
+def head_key(title) -> str:
+    """A title's product family: case-folded, parentheticals dropped, cut at ' | ', ' - ',
+    ',', 'with', 'bundle' or 'for', filler words dropped ('new', 'latest', '2023'...) and
+    who it is for ("Women's", "Men's", "Girls", ...), then the first 3 alphanumeric
+    tokens: 'Echo Dot (4th Gen) | Smart speaker with Alexa' and 'Echo Dot (3rd Gen)
+    Charcoal Bundle' are both 'echo dot'."""
+    text = re.sub(r"\([^)]*\)", " ", str(title or "").casefold())
+    text = _HEAD_CUT_RE.split(text)[0]
+    text = _HEAD_PEOPLE_RE.sub(" ", text)
+    tokens = [w for w in re.findall(r"[a-z0-9]+", text) if w not in _HEAD_DROP]
+    return " ".join(tokens[:_HEAD_TOKENS])
+
+
+def head_repeat(titles) -> tuple:
+    """(most cards of one product family, its head_key) over `titles`; (0, '') when no
+    title has a key. A tie keeps the family seen first."""
+    counts = Counter(k for k in map(head_key, titles) if k)
+    if not counts:
+        return 0, ""
+    key, n = counts.most_common(1)[0]
+    return n, key
+
+
+def _title_key(title) -> str:
+    try:
+        from app.search import title_key
+    except ImportError:   # a tree from before 2026-10-15
+        return "" if title is None else str(title).casefold()
+    return title_key(title)
+
+
+def duplicate_cards(rows) -> list:
+    """[(position, earlier position, 'title' | 'image')] for every card that repeats an
+    earlier card: the same title (search.title_key, case-folded) or the same non-empty
+    image URL. Positions are 1-based."""
+    titles, images, out = {}, {}, []
+    for pos, row in enumerate(rows, 1):
+        title = _title_key(row.get("Product_title"))
+        image = row.get("img_url")
+        image = image.strip() if isinstance(image, str) else ""
+        if title and title in titles:
+            out.append((pos, titles[title], "title"))
+        elif image and image in images:
+            out.append((pos, images[image], "image"))
+        if title:
+            titles.setdefault(title, pos)
+        if image:
+            images.setdefault(image, pos)
+    return out
+
+
+def dup_exact(rows) -> int:
+    """Cards that repeat an earlier card (duplicate_cards)."""
+    return len(duplicate_cards(rows))
+
+
+def _judged(row: dict) -> bool:
+    """The reranker scored the card (a number, not None / NaN)."""
+    score = row.get("rerank_score")
+    return isinstance(score, (int, float)) and not isinstance(score, bool) and score == score
+
+
+def _meal_has_product(meal) -> bool:
+    """A plan's meal shows at least one product: an ingredient not listed as missing
+    (app/meal_plan.build keeps a meal whose every ingredient found no product)."""
+    if not isinstance(meal, dict):
+        return False
+    ingredients = meal.get("ingredients")
+    missing = meal.get("missing")
+    missing = {t for t in missing if isinstance(t, str)} if isinstance(missing, list) else set()
+    return isinstance(ingredients, list) and any(
+        isinstance(t, str) and t and t not in missing for t in ingredients)
+
+
+def meal_columns(payload: dict) -> dict:
+    """n_meals / meals_shared / meals_empty from the meals feature's `meal_plan`
+    (2026-12-01: null | {"meals": [{"name", "ingredients", "missing"}],
+    "shared": [{"term", "meals"}]}). No field (a tree without the feature) -> {} (blank:
+    the scorer SKIPs); null -> 0 / 0 / 0. n_meals counts the meals that show at least one
+    product, meals_empty the named meals that show none (every ingredient missing: the
+    Nov 26 ask is "by each meal ... the combination of products"); meals_shared counts
+    shared ingredients that at least two meals use."""
+    if "meal_plan" not in payload:
+        return {}
+    plan = payload.get("meal_plan")
+    if not isinstance(plan, dict):
+        return {"n_meals": 0, "meals_shared": 0, "meals_empty": 0}
+    meals = plan.get("meals")
+    meals = meals if isinstance(meals, list) else []
+    shared = plan.get("shared")
+    n_shared = 0
+    for item in shared if isinstance(shared, list) else ():
+        used = item.get("meals") if isinstance(item, dict) else None
+        if isinstance(used, list) and len({m for m in used if isinstance(m, (int, str))}) >= 2:
+            n_shared += 1
+    shown = sum(_meal_has_product(meal) for meal in meals)
+    return {"n_meals": shown, "meals_shared": n_shared, "meals_empty": len(meals) - shown}
+
+
+def safe_image(url) -> str:
+    """The URL when the eyeball strip may show it (_SAFE_IMG_RE), else ''."""
+    url = url.strip() if isinstance(url, str) else ""
+    return url if _SAFE_IMG_RE.fullmatch(url) else ""
+
+
+def device_gate(query: str, bundle, lines) -> tuple:
+    """(device_gate, topped_up) for one page-1 search. device_gate: 'none' (no device ask,
+    or an accessory ask), 'n/a' (a bundle: the gate runs on flat pages only), 'off'
+    (TYPE_AWARE_RANKING or DEVICE_ROLE_RANKING off), 'acted:normal' / 'acted:drifted' /
+    'dropped:minority_pool' / 'dropped:no_core_rows' (app.main's line), 'nolog' (an ask
+    reached no gate: no_match, a guarded query, a failed search, or a tree from before
+    2026-12-01, whose normal acted path logged nothing), 'nocapture' (logging.disable
+    blocked app.main's INFO lines: main_log_lines could not read them); '' in a tree
+    without device_role. topped_up = the line's catalog top-up rows (kept when acted,
+    removed again with a dropped ask: its read_in), else None."""
+    try:
+        from app.device_role import requested_device
+    except ImportError:   # a tree from before 2026-10-27
+        return "", None
+    ask = requested_device(query)
+    if ask is None or getattr(ask, "accessory_asked", False):
+        return "none", None
+    if bundle:
+        return "n/a", None
+    if not (getattr(cfg, "TYPE_AWARE_RANKING", False)
+            and getattr(cfg, "DEVICE_ROLE_RANKING", False)):
+        return "off", None
+    if getattr(lines, "captured", True) is False:
+        return "nocapture", None
+    for line in reversed(list(lines)):
+        m = _GATE_ACTED_RE.search(line)
+        if m:
+            return f"acted:{m.group(1)}", int(m.group(3))
+        m = _GATE_DROPPED_RE.search(line)
+        if m:
+            return f"dropped:{m.group(1)}", int(m.group(3))
+    return "nolog", None
+
+
+def excluded_rows(lines) -> str:
+    """'X/Y' (X of Y pool rows dropped as stated exclusions), 'all:Y' (every row matched,
+    none dropped) or '' (no exclusion acted), from app.main's 'Exclusions:' line (the
+    last one); 'nocapture' when the lines could not be read (device_gate)."""
+    if getattr(lines, "captured", True) is False:
+        return "nocapture"
+    for line in reversed(list(lines)):
+        m = _EXCL_DROPPED_RE.search(line)
+        if m:
+            return f"{m.group(1)}/{m.group(2)}"
+        m = _EXCL_ALL_RE.search(line)
+        if m:
+            return f"all:{m.group(1)}"
+    return ""
+
+
+class _LogLines(list):
+    """main_log_lines' messages; `captured` is False when logging.disable blocked INFO."""
+    captured = True
+
+
+@contextlib.contextmanager
+def main_log_lines(name: str = "app.main"):
+    """The INFO+ messages `name` logs inside the block, whatever the logging set-up (the
+    CLI sets the root to WARNING before app.main's basicConfig; a notebook has its own).
+    When the logger would drop INFO, it is raised to INFO for the block and its INFO lines
+    are kept from the console: only what was shown before is passed on to the parent
+    handlers, so the run prints what it printed without this. A disabled logger (a
+    dictConfig with disable_existing_loggers) is enabled for the block and shows nothing,
+    as before; a process-wide logging.disable(INFO or above) cannot be read around:
+    `captured` is then False and device_gate / excluded_rows say 'nocapture'."""
+    lines = _LogLines()
+    log = logging.getLogger(name)
+    disabled = log.disabled
+    shown = logging.CRITICAL + 1 if disabled else log.getEffectiveLevel()
+    quiet = shown > logging.INFO
+    lines.captured = log.manager.disable < logging.INFO
+
+    class _Lines(logging.Handler):
+        def emit(self, record):
+            try:
+                lines.append(record.getMessage())
+            except Exception:  # noqa: BLE001 -- a bad record must not fail a search
+                pass
+            if quiet and record.levelno >= shown and log.parent is not None:
+                log.parent.callHandlers(record)
+
+    handler = _Lines(level=logging.INFO)
+    level, propagate = log.level, log.propagate
+    log.addHandler(handler)
+    log.disabled = False
+    if quiet:
+        log.setLevel(logging.INFO)
+        log.propagate = False
+    try:
+        yield lines
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+        log.propagate = propagate
+        log.disabled = disabled
+
+
+def keyword_knobs() -> dict:
+    """The knobs that shape a /keyword_search page (2026-12-01: one card per product, the
+    family cap; VARIANT_COLLAPSE decides Fashion style groups)."""
+    return {name: getattr(cfg, name, "absent")
+            for name in ("KEYWORD_DEDUP", "KEYWORD_FAMILY_CAP", "VARIANT_COLLAPSE")}
+
+
+@contextlib.contextmanager
+def keyword_search_fn(engine=None):
+    """(fetch, build seconds or None) for the pre-call check's keyword side: fetch(query,
+    page, page_size, sponsored) = app.main.keyword_search called as the API serves it
+    (every endpoint parameter passed; 0 LLM). The engine: `engine` (set for the block
+    only), else the API's own (main._keyword_engine), else one built here on the loaded
+    catalog as the API's start-up does -- KeywordSearchEngine().index(get_dataframe()):
+    BM25 plus the product groups, ~50-60 s on the laptop's 300K rows -- and left on
+    main._keyword_engine for the next check, as the API keeps it."""
+    import app.main as main
+
+    previous, build_s = main._keyword_engine, None
+    if engine is None and previous is None:
+        from app.keyword_search import KeywordSearchEngine
+        from app.search import get_dataframe
+
+        t0 = time.perf_counter()
+        engine = KeywordSearchEngine()
+        engine.index(get_dataframe())
+        build_s = time.perf_counter() - t0
+        previous = engine
+    elif engine is None:
+        engine = previous
+    params = inspect.signature(main.keyword_search).parameters
+
+    def fetch(query: str, page: int, page_size: int, sponsored: bool) -> dict:
+        kwargs = {"query": query, "top_k": page_size, "page": page, "sponsored": sponsored}
+        for name, p in params.items():
+            if name not in kwargs and p.default is not p.empty:
+                kwargs[name] = getattr(p.default, "default", p.default)
+        return main.keyword_search(**kwargs)
+
+    main._keyword_engine = engine
+    try:
+        yield fetch, build_s
+    finally:
+        main._keyword_engine = previous
+
+
+def effective_config() -> dict:
+    """app.main.effective_config() (the dict the API and the App log at start-up as
+    "Effective config:"; no key, token or query), plus the meals knob when that dict has
+    no meal key, and RERANK_INPUT_K as app/reranker.py imported it BY VALUE (CLAUDE.md:
+    set it in the env before the first app import, else main.py's window and the reranker
+    disagree). 0 LLM."""
+    import app.main as main
+    import app.reranker as reranker_module
+
+    out = dict(main.effective_config())
+    if not any(k.startswith("meal") for k in out):
+        out["meal_plans"] = getattr(cfg, "MEAL_PLANS_ENABLED", "absent")
+    out["rerank_input_k (reranker)"] = getattr(reranker_module, "RERANK_INPUT_K", "absent")
+    return out
+
+
+def two_page_metrics(spec: QuerySpec, payload: dict, page2: Optional[dict]) -> dict:
+    """The page-1 + page-2 columns: the cards of pages 1 and 2 as served at PAGE_SIZE
+    (page 1 alone when page 2 failed). A page 1 served WHOLE -- longer than PAGE_SIZE: a
+    meal plan, app.main serves every slot on page 1 and page 2 is empty -- counts every
+    card, so the last meal's slots are read too; the *_top12 columns read the first
+    PAGE_SIZE cards. The rulers read the raw titles, as page_metrics does (a regex with a
+    literal space must not judge one card two ways); titles_top24 is spacing-folded for
+    display. context_fit_top24 / items_bad_top24 / vertical_top24 only where the spec sets
+    their rulers; core_top24 only for a `core` row's flat page, as core_top12 (2026-12-01:
+    E2's page 2 drifted to cameras behind 12 phones on page 1)."""
+    served = list(payload.get("results") or [])
+    page1 = served if len(served) > PAGE_SIZE else served[:PAGE_SIZE]
+    rows = page1 + list((page2 or {}).get("results") or [])[:PAGE_SIZE]
+    titles = [str(r.get("Product_title") or "") for r in rows]
+    n_head, key = head_repeat(titles[:PAGE_SIZE])
+    shown = (" ".join(t.split()).replace(TITLE_SEP.strip(), "|")[:TITLE_CHARS]
+             for t in titles)
+    m = {
+        "total_results": payload.get("total_results"),
+        "judged_top12": _share(_judged(r) for r in page1[:PAGE_SIZE]),
+        "judged_top24": _share(_judged(r) for r in rows),
+        "dup_exact_top24": dup_exact(rows),
+        "head_repeat_top12": n_head,
+        "head_repeat_key": key,
+        "images_top24": TITLE_SEP.join(safe_image(r.get("img_url")) for r in rows),
+        "titles_top24": TITLE_SEP.join(shown),
+    }
+    if spec.none_re or spec.any_re:
+        m["context_fit_top24"] = _share(_fit_flags(spec, titles))
+    if spec.vertical_in or spec.vertical_not:
+        m["vertical_top24"] = _share(_vertical_flags(spec, rows))
+    if spec.bad_re is not None:
+        m["items_bad_top24"] = sum(bool(spec.bad_re.search(t)) for t in titles)
+    if spec.core and not payload.get("bundle_type"):
+        flags = core_flags(rows, spec.core)
+        if flags is not None and flags:
+            m["core_top24"] = _share(flags)
+    m.update(meal_columns(payload))
+    return m
 
 
 # ------------------------------------------------------------------ memoisation
@@ -563,7 +936,7 @@ def _run_one(main, spec, arm, knob, rep, kwargs, memo, relevant) -> dict:
     page_cache.clear()
     memo.reused = set()
     t0 = time.perf_counter()
-    with track_usage() as usage:
+    with track_usage() as usage, main_log_lines() as log_lines:
         try:
             payload, failure = main.search(query=spec.query, **kwargs), None
         except Exception as e:  # noqa: BLE001 -- one query failing must not end the run
@@ -591,6 +964,9 @@ def _run_one(main, spec, arm, knob, rep, kwargs, memo, relevant) -> dict:
         # 2026-10-27: device asks order the window, display, sorts and ads, and change the
         # reranker's inputs (a device text, a ` | role=` field); inside the arm's knob
         "device_role_ranking": getattr(cfg, "DEVICE_ROLE_RANKING", "absent"),
+        # 2026-12-01: the meals feature's knob (a recipe ask naming no single dish gets
+        # named meals: the `meal_plan` field n_meals / meals_shared read); outside the arms
+        "meal_plans": getattr(cfg, "MEAL_PLANS_ENABLED", "absent"),
         "prompts_sha": _prompts_sha(),
         "group": spec.group, "query": spec.query,
         "requested": ",".join(sorted(requested)) if requested else "",
@@ -611,7 +987,42 @@ def _run_one(main, spec, arm, knob, rep, kwargs, memo, relevant) -> dict:
     row["ms_retrieve"] = lat.get("retrieve", "")
     row["ms_rerank"] = "" if "rerank" in memo.reused else lat.get("rerank", "")
     row["ms_total"] = "" if memo.reused else wall_ms
+    # Last, so nothing above (llm_calls, memo, latencies) sees page 2
+    row.update(_review_columns(main, spec, kwargs, memo, payload, failure, log_lines))
     return row
+
+
+def _page_two(main, spec, kwargs, memo) -> tuple:
+    """(page-2 payload or None, its LLM calls) as the UI asks for it: follow_up=True on
+    results already shown, so it is served from page_cache (or a fallen-back page's
+    degraded store) with 0 calls. The calls count provider calls, memo hits and, under
+    --mode both, stages this script's replay answered: each means page 2 ran the pipeline
+    again. A failed page 2 counts as 'error:<type>' (the scorer's valid bar fails it)."""
+    extra = {"page": 2}
+    params = inspect.signature(main.search).parameters
+    if "follow_up" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        extra["follow_up"] = True   # a tree from before 2026-10-15 has no follow_up
+    reused, memo.reused = memo.reused, set()
+    try:
+        with track_usage() as usage:
+            try:
+                page2 = main.search(query=spec.query, **{**kwargs, **extra})
+            except Exception as e:  # noqa: BLE001 -- reported in the row, never raised
+                return None, f"error:{type(e).__name__}"
+        return page2, usage["calls"] + usage.get("memo_hits", 0) + len(memo.reused)
+    finally:
+        memo.reused = reused
+
+
+def _review_columns(main, spec, kwargs, memo, payload, failure, lines) -> dict:
+    """The 2026-12-01 columns (COLUMNS): the device gate and exclusions page 1 logged,
+    then page 2 and the two-page rulers; no page 2 when page 1 raised."""
+    gate, topped_up = device_gate(spec.query, payload.get("bundle_type") or None, lines)
+    out = {"device_gate": gate, "topped_up": topped_up, "excluded_rows": excluded_rows(lines)}
+    if failure is None:
+        page2, out["p2_llm_calls"] = _page_two(main, spec, kwargs, memo)
+        out.update(two_page_metrics(spec, payload, page2))
+    return out
 
 
 def _print_row(row: dict) -> None:
@@ -625,6 +1036,12 @@ def _print_row(row: dict) -> None:
             bits.append(f"{label}={row[col]}")
     if row.get("bundle_type"):
         bits.append(f"bundle={row['bundle_type']}")
+    if row.get("device_gate") not in (None, "", "none", "n/a"):
+        bits.append(f"gate={row['device_gate']}")
+    if row.get("dup_exact_top24"):
+        bits.append(f"dup24={row['dup_exact_top24']}")
+    if row.get("p2_llm_calls") not in (None, "", 0):
+        bits.append(f"P2_CALLS={row['p2_llm_calls']}")
     if row["fell_back"]:
         bits.append(f"FELL_BACK={row['fell_back']}")
     if row["memo"]:
@@ -797,6 +1214,11 @@ def summarise(rows, specs, rerank, out_path) -> dict:
         print(f"  !  routing differs from expected on {len(misrouted)} run(s): "
               + "; ".join(sorted({f"{r['query']!r} -> {r.get('bundle_type') or 'flat'}"
                                   for r in misrouted})))
+    page2_calls = [r for r in rows if r.get("p2_llm_calls") not in (None, "", 0)]
+    if page2_calls:
+        print(f"  !  page 2 was not served from page_cache on {len(page2_calls)} run(s) "
+              f"({sorted({str(r['p2_llm_calls']) for r in page2_calls})} LLM calls): a "
+              "follow-up page re-ran the pipeline")
     reused = [r for r in rows if r["memo"]]
     if reused:
         print(f"  memo         = {len(reused)} run(s) replayed the first arm's LLM output "
@@ -811,6 +1233,8 @@ def summarise(rows, specs, rerank, out_path) -> dict:
                                            for a, k in knobs.items())))
     print("  outfits      = OUTFIT_BUNDLES_ENABLED="
           + ",".join(sorted({str(r.get("outfit_bundles", "absent")) for r in rows})))
+    print("  meals        = MEAL_PLANS_ENABLED="
+          + ",".join(sorted({str(r.get("meal_plans", "absent")) for r in rows})))
     print("  row text     = "
           + ",".join(sorted({str(r.get("row_text_case", "absent")) for r in rows})))
     print("  search text  = "
@@ -946,6 +1370,202 @@ def _selftest_metrics():
         except (ValueError, re.error):
             continue
         raise AssertionError(f"accepted {bad}")
+
+
+def _selftest_review_columns():
+    """The 2026-12-01 rulers on hand-built pages and log lines (no app.main import)."""
+    # Product family: parentheticals, cuts and filler words; a tie keeps the first seen
+    assert head_key("Echo Dot (4th Gen) | Smart speaker with Alexa") == "echo dot"
+    assert head_key("All-new Echo Dot (5th Gen, 2022 release) Bundle with bulb") == "echo dot"
+    assert head_key("Amy's Frozen Burrito, Bean & Rice, 6 oz") == "amy s frozen"
+    assert head_key("Kasa Smart Plug HS103P2 - 2 pack") == "kasa smart plug"
+    assert head_key("") == "" and head_key(None) == ""
+    # who it is for is no family: two ROMWE dresses are two families, Amy's stays Amy's
+    assert head_key("ROMWE Women's Floral Print Wrap Dress") == "romwe floral print"
+    assert head_key("ROMWE Women’s Solid Midi Dress") == "romwe solid midi"
+    assert head_key("Nike Mens Revolution 5 Running Shoe") == "nike revolution 5"
+    assert head_key("Boyfriend Jeans for Women") == "boyfriend jeans"
+    assert head_repeat(["Echo Dot (3rd Gen)", "Kasa Smart Plug", "Echo Dot (4th Gen)",
+                        "Kasa Smart Plug Mini"]) == (2, "echo dot")
+    assert head_repeat([]) == (0, "")
+    # Exact repeats: a case-only title copy, a shared image, never an empty image
+    page = [{"Product_title": "Black Midi Dress", "img_url": "https://x/1.jpg"},
+            {"Product_title": "BLACK MIDI DRESS", "img_url": "https://x/2.jpg"},
+            {"Product_title": "Band 22mm", "img_url": "https://x/3.jpg"},
+            {"Product_title": "Band 20mm", "img_url": "https://x/3.jpg"},
+            {"Product_title": "Plain Tee", "img_url": ""},
+            {"Product_title": "Plain Tank", "img_url": None}]
+    assert duplicate_cards(page) == [(2, 1, "title"), (4, 3, "image")]
+    assert dup_exact(page) == 2 and dup_exact([]) == 0
+    assert [_judged({"rerank_score": v}) for v in (80, 0, 40.5, None, float("nan"), True)] \
+        == [True, True, True, False, False, False]
+    # Meals: no field -> not scored; null -> 0; a plan -> the meals that show a product,
+    # the named meals that show none, and shared terms (>= 2 meals)
+    assert meal_columns({"results": []}) == {}
+    assert meal_columns({"meal_plan": None}) == \
+        {"n_meals": 0, "meals_shared": 0, "meals_empty": 0}
+    plan = {"meals": [{"name": "a", "ingredients": ["eggs", "rice"], "missing": []},
+                      {"name": "b", "ingredients": ["oil", "tofu"], "missing": ["tofu"]},
+                      {"name": "c", "ingredients": ["eggs"]}],
+            "shared": [{"term": "eggs", "meals": [0, 2]}, {"term": "salt", "meals": [1]},
+                       {"term": "oil", "meals": [1, 1]}, "junk"]}
+    assert meal_columns({"meal_plan": plan}) == \
+        {"n_meals": 3, "meals_shared": 1, "meals_empty": 0}
+    # a meal whose every ingredient found no product is named but shows nothing
+    plan["meals"][1]["missing"] = ["oil", "tofu"]
+    plan["meals"].append("junk")
+    assert meal_columns({"meal_plan": plan}) == \
+        {"n_meals": 2, "meals_shared": 1, "meals_empty": 2}
+    assert [safe_image(u) for u in ("https://m.media/x.jpg", " https://a/b.png ",
+                                    "http://a/b.png", "javascript:alert(1)",
+                                    'https://a/b".jpg', "https://a/b c.jpg", None)] == \
+        ["https://m.media/x.jpg", "https://a/b.png", "", "", "", "", ""]
+    # The gate line app.main logs for page 1 (the last one wins), an exclusion line
+    acted = ("Device-role ranking: device ask acted (path=drifted, core_pool=2, "
+             "topped_up=13, core_window=15).")
+    dropped = "Device-role ranking: device ask dropped (minority_pool, core_pool=0, read_in=0)."
+    phone = "smartphone with a great camera"
+    gates = [device_gate(phone, None, [dropped, acted]), device_gate(phone, None, [dropped]),
+             device_gate(phone, None, ["Exclusions: 3 of 40 pool rows dropped."]),
+             device_gate(phone, "setup", [acted]), device_gate("black dress", None, [acted]),
+             device_gate("apple watch band", None, [acted])]
+    if gates[0] != ("", None):   # "" = a tree without app/device_role.py
+        assert gates == [("acted:drifted", 13), ("dropped:minority_pool", 0),
+                         ("nolog", None), ("n/a", None), ("none", None), ("none", None)], gates
+        old = getattr(cfg, "DEVICE_ROLE_RANKING", _ABSENT)
+        try:
+            cfg.DEVICE_ROLE_RANKING = False
+            assert device_gate(phone, None, [acted]) == ("off", None)
+        finally:
+            if old is _ABSENT:
+                del cfg.DEVICE_ROLE_RANKING
+            else:
+                cfg.DEVICE_ROLE_RANKING = old
+    assert excluded_rows(["x", "Exclusions: 3 of 40 pool rows dropped."]) == "3/40"
+    assert excluded_rows(["Exclusions: every one of 12 pool rows matched; none dropped."]) \
+        == "all:12"
+    assert excluded_rows([acted]) == ""
+    # page 1's LAST line wins (a 2x re-retrieval logs a second one)
+    assert excluded_rows(["Exclusions: 3 of 40 pool rows dropped.",
+                          "Exclusions: 5 of 80 pool rows dropped."]) == "5/80"
+    blocked = _LogLines([acted, "Exclusions: 3 of 40 pool rows dropped."])
+    blocked.captured = False
+    assert excluded_rows(blocked) == "nocapture"
+    if gates[0] != ("", None):
+        assert device_gate(phone, None, blocked) == ("nocapture", None)
+        assert device_gate("black dress", None, blocked) == ("none", None)
+    # Two pages: rulers over 24 cards, page 1 alone for the family and judged_top12
+    spec = prepare({"query": "summer dress not floral", "context_none_of": ["floral"],
+                    "component_bad": r"\bmini\b"})
+    p1 = [{"Product_title": f"Solid Midi Dress {i}", "rerank_score": 80} for i in range(12)]
+    p2 = [{"Product_title": "Floral Mini Dress", "rerank_score": None}] + \
+        [{"Product_title": f"Linen Maxi Dress {i}"} for i in range(11)]
+    m = two_page_metrics(spec, {"results": p1, "total_results": 40, "meal_plan": None},
+                         {"results": p2})
+    assert (m["total_results"], m["judged_top12"], m["judged_top24"], m["context_fit_top24"],
+            m["items_bad_top24"], m["dup_exact_top24"], m["head_repeat_top12"],
+            m["head_repeat_key"], m["n_meals"]) == \
+        (40, 1.0, 0.5, 0.958, 1, 0, 12, "solid midi dress", 0), m
+    titles = m["titles_top24"].split(TITLE_SEP)
+    assert len(titles) == 24 and titles[12] == "Floral Mini Dress"
+    alone = two_page_metrics(spec, {"results": p1[:2]}, None)
+    assert alone["judged_top24"] == 1.0 and "n_meals" not in alone \
+        and alone["total_results"] is None
+    # page 2 is cut at PAGE_SIZE, and a family repeating on page 2 only is no page-1 repeat
+    p1b = [{"Product_title": f"Brand{i} Linen Midi Dress"} for i in range(12)]
+    p2b = [{"Product_title": f"Echo Dot (Gen {i}) Speaker"} for i in range(14)]
+    m = two_page_metrics(spec, {"results": p1b}, {"results": p2b})
+    assert (m["head_repeat_top12"], len(m["titles_top24"].split(TITLE_SEP))) == (1, 24), m
+    assert two_page_metrics(spec, {"results": p2b[:12]}, None)["head_repeat_top12"] == 12
+    # a page 1 served whole (a meal plan: 13 slots, page 2 empty): slot 13 is read too
+    grocery = prepare({"query": "three meals", "bundle": "recipe", "vertical_in": ["grocery"],
+                       "component_bad": r"\b(frozen (meals?|dinners?)|frying pans?)\b"})
+    slots = [_fake_row(i, f"Staple {i} Rice", "Grocery", "Grocery") for i in range(12)] + \
+        [_fake_row(12, "Banquet Frozen Dinner Salisbury Steak", "Grocery", "Grocery"),
+         _fake_row(13, "Cast Iron Frying  Pan", "Home", "Kitchen")]
+    whole = {"results": slots, "bundle_type": "recipe", "total_results": 14,
+             "meal_plan": {"meals": [{"name": "a", "ingredients": ["rice"], "missing": []}],
+                           "shared": []}}
+    m = two_page_metrics(grocery, whole, {"results": []})
+    page = page_metrics(grocery, whole)
+    assert (page["items_bad"], page["n_results"], page["vertical_top12"]) == (0, 12, 1.0)
+    # the double-spaced 'Frying  Pan' is no frying pan to either ruler: one card, one way
+    assert (m["items_bad_top24"], m["vertical_top24"], m["judged_top24"], m["n_meals"],
+            len(m["titles_top24"].split(TITLE_SEP))) == (1, 0.929, 0.0, 1, 14), m
+    pan = page_metrics(grocery, {"results": slots[13:]})
+    assert pan["items_bad"] == two_page_metrics(grocery, {"results": slots[13:]},
+                                                None)["items_bad_top24"] == 0
+    # images: https only, aligned with the titles
+    imgs = two_page_metrics(spec, {"results": [
+        {"Product_title": "A", "img_url": "https://img/a.jpg"},
+        {"Product_title": "B || C", "img_url": "javascript:x"}]}, None)
+    assert imgs["images_top24"].split(TITLE_SEP) == ["https://img/a.jpg", ""], imgs
+    assert imgs["titles_top24"].split(TITLE_SEP) == ["A", "B | C"], imgs
+    # core_top24 (2026-12-01): a `core` row's flat pages 1+2, by device_role.is_core; E2's
+    # live page 2 drifted to cameras after its 15th phone (items_bad_top24 saw 2 of 9)
+    phones = prepare({"query": "smartphone with a great camera", "core": "phone"})
+    phone = [_fake_row(i, f"Samsung Galaxy A{i} Unlocked Android Smartphone 64GB",
+                       "Electronics", "Electronics") for i in range(15)]
+    other = [_fake_row(20 + i, t, "Electronics", "Electronics") for i, t in enumerate(
+        ["SGIN Tablet, Android 12 Tablets, 10 inch Tablet with 2GB RAM",
+         "High-Definition Document Camera with 5'' LCD Preview Screen",
+         "LOREX LNC204 Wireless 720P HD IP Camera (Black)"] * 3)]
+    if core_flags(phone[:1], "phone") is not None:   # None in a pre-change worktree
+        m = two_page_metrics(phones, {"results": phone[:12]}, {"results": phone[12:] + other})
+        assert m["core_top24"] == 0.625, m       # 15 phones of 24
+        assert two_page_metrics(phones, {"results": phone[:12]}, None)["core_top24"] == 1.0
+        assert "core_top24" not in two_page_metrics(
+            phones, {"results": phone[:12], "bundle_type": "setup"}, None)
+        assert "core_top24" not in two_page_metrics(spec, {"results": phone[:12]}, None)
+    # The log capture: INFO lines kept whatever the level; the console (a parent's
+    # handler here) shows what it showed without the capture, no more, no less
+    parent = logging.getLogger("eval_page_types_selftest")
+    child = logging.getLogger("eval_page_types_selftest.main")
+    seen = []
+
+    class _Seen(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    probe = _Seen()
+    parent.addHandler(probe)
+    parent.propagate = False
+    try:
+        for level, shown in ((logging.WARNING, ["shown 2"]),
+                             (logging.INFO, ["hidden 1", "shown 2"])):
+            seen.clear()
+            parent.setLevel(level)
+            with main_log_lines(child.name) as lines:
+                child.info("hidden %d", 1)
+                child.warning("shown %d", 2)
+            assert lines == ["hidden 1", "shown 2"] and seen == shown, (level, lines, seen)
+            assert lines.captured
+            assert child.level == logging.NOTSET and child.propagate and not child.handlers
+        # a disabled logger (dictConfig's disable_existing_loggers) is read and still
+        # shows nothing; a process-wide logging.disable cannot be read around
+        seen.clear()
+        child.disabled = True
+        with main_log_lines(child.name) as lines:
+            child.info("hidden %d", 3)
+            child.warning("hidden %d", 4)
+        assert lines == ["hidden 3", "hidden 4"] and lines.captured and seen == [], seen
+        assert child.disabled
+        child.disabled = False
+        logging.disable(logging.INFO)
+        try:
+            with main_log_lines(child.name) as lines:
+                child.info("blocked %d", 5)
+        finally:
+            logging.disable(logging.NOTSET)
+        assert lines == [] and lines.captured is False
+    finally:
+        parent.removeHandler(probe)
+        parent.propagate = True
+        parent.setLevel(logging.NOTSET)
+        child.handlers.clear()
+        child.setLevel(logging.NOTSET)
+        child.propagate = True
+        child.disabled = False
 
 
 def _selftest_memo():
@@ -1145,6 +1765,20 @@ def _selftest_run():
     assert {r["rejects_after_tail"] for r in written} ==         {str(getattr(cfg, "REJECTS_AFTER_TAIL", "absent"))}
     assert {r["variant_collapse"] for r in written} ==         {str(getattr(cfg, "VARIANT_COLLAPSE", "absent"))}
     assert {r["prompts_sha"] for r in written} == {_prompts_sha()}
+    # 2026-12-01 columns: page 2 from page_cache (or the degraded store) with no call --
+    # translate_calls above would have grown otherwise -- and the two-page rulers
+    assert {r["meal_plans"] for r in written} == {str(getattr(cfg, "MEAL_PLANS_ENABLED",
+                                                              "absent"))}
+    assert all(r["p2_llm_calls"] == 0 for r in rows), [r["p2_llm_calls"] for r in rows]
+    assert {r["p2_llm_calls"] for r in written} == {"0"}
+    assert all(r["device_gate"] in ("none", "") and r["excluded_rows"] == "" for r in rows)
+    assert all(r.get("n_meals") in (None, 0) for r in rows)   # no recipe ask here
+    assert (flat["total_results"], flat["judged_top12"], flat["judged_top24"],
+            flat["context_fit_top24"], flat["dup_exact_top24"]) == (7, 1.0, 1.0, 0.714, 0), flat
+    assert len(flat["titles_top24"].split(TITLE_SEP)) == 7
+    kitkat_row = by[("kit kat", 1, plan[0][0])]
+    assert (kitkat_row["head_repeat_top12"], kitkat_row["head_repeat_key"]) == \
+        (3, "kit kat wafer"), kitkat_row
     assert out_path.name.startswith(f"page_types_{'head' if len(plan) == 1 else 'both'}_")
     for p in tmp.iterdir():
         p.unlink()
@@ -1153,7 +1787,8 @@ def _selftest_run():
 
 def selftest() -> int:
     failed = 0
-    for fn in (_selftest_metrics, _selftest_memo, _selftest_run):
+    fns = (_selftest_metrics, _selftest_review_columns, _selftest_memo, _selftest_run)
+    for fn in fns:
         try:
             fn()
             print(f"PASS  {fn.__name__}")
@@ -1163,7 +1798,7 @@ def selftest() -> int:
 
             traceback.print_exc()
             print(f"FAIL  {fn.__name__}: {type(e).__name__}: {str(e)[:500]}")
-    print(f"\nselftest: {3 - failed} passed, {failed} failed "
+    print(f"\nselftest: {len(fns) - failed} passed, {failed} failed "
           f"(knob {'present' if hasattr(cfg, 'TYPE_AWARE_RANKING') else 'absent'})")
     return 1 if failed else 0
 

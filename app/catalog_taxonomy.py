@@ -701,6 +701,19 @@ _ELECTRONICS_TABLE = {
 }
 
 _NOT_AFTER_NUM = r"(?<!\d)(?<!\d )"
+# What may follow a Galaxy / Xperia model name in a HANDSET title (2026-12-01, the E2
+# review: 15 real smartphones were filed as cameras, parts, protection plans or nothing; 14
+# read as phones now, the 15th is a pinned misread in tests/test_catalog_taxonomy.py --
+# "SAMSUNG Galaxy A50 SM-A505G 128GB, Dual Sim, ... Triple Camera" read its "Triple
+# Camera" segment, "Galaxy J8 (64GB, 4GB RAM)" its RAM, "Galaxy S4 i337" nothing): the end
+# of a clause, a storage size or an unlock / network word (after a release year too:
+# "Galaxy J2 Core 2018 Factory Unlocked"), or a model code ("sm-a505g", "i337", "sol26").
+# An accessory's head names its add-on noun after the model ("Galaxy S4 Case"), and the
+# right-most phrase of the segment wins; a bare year is no cue ("Galaxy J7 2017, J7 Prime,
+# ... Wallet Case" lists the phones a case fits)
+_PHONE_NEXT = (r"(?= *$|,| -| \(|\.(?!\d)|\s+(?:(?:19|20)\d\d\s+)?(?:\d+ ?gb|unlocked|renewed|"
+               r"fully|factory|smartphone|cell|5g|4g|lte|android|gsm|dual sim|duos|"
+               r"[a-z]{1,4}-?[a-z]?\d{2,}\w*))")
 
 ELEC_RULES = [
     R("headphones",
@@ -735,8 +748,12 @@ ELEC_RULES = [
       r"satellite (?:communicators?|messengers?)|"
       r"iphone(?: (?:\d+|x[rs]?|se))?(?: (?:pro|plus|max|mini))*(?= *$|,| -| \(|\s+(?:\d+ ?gb|"
       r"unlocked|renewed|fully|factory|smartphone|cell))|"
-      r"galaxy (?:s|note|a|z ?flip|z ?fold)\s?\d+\w*(?= *$|,| -| \(|\s+(?:\d+ ?gb|unlocked|renewed|"
-      r"factory|smartphone|cell|5g|lte|android))|"
+      r"(?:galaxy (?:s|note|a|j|m|z ?flip|z ?fold)\s?\d+\w*|galaxy s (?:ii|iii|iv)|"
+      # the Xperia line letters spelled out: a letter RANGE would let the rule end on any
+      # token and run unindexed (_pattern_index)
+      r"xperia (?:(?:z|l|m|e|c|t|x|xa|xz|sp|v|j|a)\d{0,2}(?:s|c|v)?|\d{1,2}))"
+      r"(?: (?:plus|lite|core|mini|neo|prime|pro|active|edge|ultra|compact|premium|duos|"
+      r"ii|iii|iv))*" + _PHONE_NEXT + r"|"
       r"pixel \d\w*(?= *$|,| -| \(|\s+(?:\d+ ?gb|unlocked|renewed|factory|smartphone|5g))|"
       r"phones?(?= *$))\b"),
     R("computers",
@@ -892,6 +909,8 @@ ELEC_RULES = [
       r"(?= *$|,| -| \(| for| case| series)|"
       r"(?:defender|commuter|symmetry) series|dust (?:covers?|plugs?)|keyboard (?:covers?|skins?|"
       r"protectors?)|"
+      # "BUILT Neoprene Smartphone Pocket" is a pouch, not a phone (2026-12-01)
+      r"(?:smart ?|cell ?|mobile )?phone pockets?|"
       r"arm ?bands?(?! (?:for (?:apple )?watch|compatible with (?:apple )?watch)))\b"),
     R("cases",
       r"\b(?:charging|carrying|charger|battery|travel|storage) cases?\b", weak=True),
@@ -1118,6 +1137,9 @@ ELEC_RULES = [
       r"(?:stud|metal|cable|wire|voltage) (?:finders?|detectors?)|metal detectors?)\b"),
     R("service",
       r"\b(?:protection plans?|(?:extended |accident(?:al)? )(?:protection|warranty)(?: plans?)?|"
+      # a listing's own warranty line is no plan: "Sony Xperia Z3 ... No Warranty (Black)",
+      # "Xperia L C2104 Unlocked Phone--U.S. Warranty" are handsets (2026-12-01)
+      r"(?<!no )(?<!without )(?<!u\.s\. )"
       r"warranty(?: plans?)?(?= *$|,| -| \(| for| \d)|extended warrant(?:y|ies)|applecare\+?|"
       r"service plans?|"
       r"(?:\d|one|two|three|four|five)[- ](?:year|yr)s? (?:protection|warranty|plan))\b"),

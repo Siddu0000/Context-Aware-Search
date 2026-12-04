@@ -819,7 +819,24 @@ def test_prompts_digest_covers_cross_sell_and_is_what_run_eval_records():
         assert llm_memo.prompts_digest() != base
     with patched(translator, {"QUERY_EXPANSION_PROMPT": translator.QUERY_EXPANSION_PROMPT + " "}):
         assert llm_memo.prompts_digest() != base
+    # 2026-12-01: the meal-plan prompt too -- the only prompt the G1 / G5 pages depend on
+    # (the review: a mutant dropping it from the digest survived every suite)
+    with patched(translator, {"RECIPE_MEALS_PROMPT": translator.RECIPE_MEALS_PROMPT + " "}):
+        assert llm_memo.prompts_digest() != base
     assert llm_memo.prompts_digest() == base
+
+
+def test_the_meal_plans_knob_is_recorded():
+    """MEAL_PLANS_ENABLED (2026-12-01) reaches the start-up "Effective config" line and
+    /healthz (main.effective_config) and run_eval's MLflow params, read live: an A/B of the
+    knob is told apart (the review: mutants dropping either survived every suite)."""
+    import app.main as main
+    import eval.run_eval as run_eval
+
+    for on in (True, False):
+        with patched(cfg, {"MEAL_PLANS_ENABLED": on}):
+            assert main.effective_config()["meal_plans"] is on
+            assert run_eval._run_params(True, ("Product_title",), True)["meal_plans"] is on
 
 
 # ------------------------------------------------------------------ CLI

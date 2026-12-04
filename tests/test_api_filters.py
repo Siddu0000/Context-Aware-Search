@@ -37,6 +37,23 @@ from app.scoring import bayesian_rating  # noqa: E402
 _ABSENT = object()
 
 
+class _Skipped(Exception):
+    """Raised by _skip() under the plain runner (it reports it), pytest or not."""
+
+
+_PLAIN_RUNNER = False  # set by __main__: pytest.skip() there would abort the whole run
+
+
+def _skip(reason):
+    if _PLAIN_RUNNER:
+        raise _Skipped(reason)
+    try:
+        import pytest
+    except ImportError:
+        raise _Skipped(reason)
+    pytest.skip(reason)
+
+
 @contextlib.contextmanager
 def patched(obj, attrs: dict):
     """setattr for the duration; an attribute the object lacks is removed again after."""
@@ -1552,10 +1569,17 @@ def test_number_and_department_helpers():
 
 
 # ------------------------------------------------------------------ /keyword_search
+# Seven DIFFERENT shoes. Until 2026-12-01 they were "Red Running Shoe Model 0..6", which
+# search.style_key reads as one product (it drops 1-2 digit numbers: sizes on Fashion
+# titles), so KEYWORD_DEDUP would rightly show them as one card
+_SHOE_MODELS = ("Alpha", "Bravo", "Comet", "Delta", "Ember", "Falcon", "Glider")
+
+
 def _engine():
     rows = []
-    for i in range(7):
-        rows.append({"Product_title": f"Red Running Shoe Model {i}", "categ_lvl2_name": "Shoes",
+    for i, model in enumerate(_SHOE_MODELS):
+        rows.append({"Product_title": f"Red Running Shoe Model {model}",
+                     "categ_lvl2_name": "Shoes",
                      "average_rating": 4.0, "rating_number": 10 * (7 - i),
                      "parent_asin": f"S{i}", "bsns_vrtcl_name": "Fashion"})
     rows.append({"Product_title": "Blue Kettle", "categ_lvl2_name": "Kitchen",
@@ -1567,6 +1591,12 @@ def _engine():
 
 
 def test_keyword_search_pages():
+    for dedup in (True, False):     # seven products: one card each, either way
+        with patched(cfg, {"KEYWORD_DEDUP": dedup}):
+            _keyword_search_pages()
+
+
+def _keyword_search_pages():
     engine = _engine()
     full, n, *_ = engine.search("red running shoe", k=50)
     order = [r["Product_title"] for r in full]
@@ -1600,20 +1630,672 @@ def test_keyword_search_pages():
     assert all(isinstance(r["catalog_index"], int) for r in rows)
 
 
+# ------------------------------------------------------------------ /keyword_search dedup
+# KEYWORD_DEDUP (2026-12-01, app/keyword_dedup.py): one card per product. Every row
+# carries "fixture" in its description, so the query "fixture" matches all of them;
+# `want` = the products the rules must leave (by row number).
+def _kw(title, store, vertical, i, **over):
+    row = {"Product_title": title, "store": store, "bsns_vrtcl_name": vertical,
+           "categ_lvl2_name": vertical, "prod_description": "fixture listing",
+           "average_rating": 4.0, "rating_number": 500 - 7 * i, "parent_asin": f"P{i:02d}",
+           "img_url": f"https://img.example/{i}.jpg", "color": None,
+           "product_type": "apparel" if vertical == "Fashion" else None}
+    row.update(over)
+    return row
+
+
+_DEDUP_ROWS = [
+    # Fashion: an identical title (two colours) and a colour-word title variant (style_key)
+    ("Floral Summer Maxi Dress for Women", "Huhot", "Fashion", {"color": "Red"}),
+    ("Floral Summer Maxi Dress for Women", "Huhot", "Fashion", {"color": "Blue"}),
+    ("Floral Summer Maxi Dress for Women Navy Blue", "Huhot", "Fashion", {"color": "Navy"}),
+    # a generic short title merges within one store only; a 4+ token one across stores
+    ("Wireless Earbuds", "SoundA", "Electronics", {}),
+    ("Wireless Earbuds", "SoundB", "Electronics", {}),
+    ("Noise Cancelling Wireless Earbuds Pro", "SoundA", "Electronics", {}),
+    ("Noise Cancelling Wireless Earbuds Pro", "SoundC", "Electronics", {}),
+    # Grocery: sizes of one product merge in one store; flavours (colour words) do not
+    ("Zesty Olive Oil 16.9 oz (Pack of 2)", "Zesty", "Grocery", {}),
+    ("Zesty Olive Oil 25.4 oz (Pack of 2)", "Zesty", "Grocery", {}),
+    ("Zesty Olive Oil 33.8 oz (Pack of 2)", "Olive Depot", "Grocery", {}),
+    ("Calm Green Tea 100 Count", "Calm", "Grocery", {}),
+    ("Calm Black Tea 100 Count", "Calm", "Grocery", {}),
+    # Electronics: a model number keeps products apart; a colour word does not
+    ("Echo Dot (3rd Gen) Charcoal", "Amazon", "Electronics", {}),
+    ("Echo Dot (4th Gen) Charcoal", "Amazon", "Electronics", {}),
+    ("Slim iPhone 12 Case Black", "CaseCo", "Electronics", {}),
+    ("Slim iPhone 13 Case Black", "CaseCo", "Electronics", {}),
+    ("Phone 14 Adapter", "Luco", "Electronics", {}),
+    ("Phone 16 Adapter", "Luco", "Electronics", {}),
+    ("Portable Speaker - Blue", "Insignia", "Electronics", {}),
+    ("Portable Speaker - Red", "Insignia", "Electronics", {}),
+    # the mojibake "Â" of a no-break space read as Latin-1 is not a different title
+    ("Granvela Ultra-Thin Smart Cover Case for iPad Air", "Granvela", "Electronics", {}),
+    ("GranvelaÂ Ultra-Thin Smart Cover Case for iPad Air", "Granvela", "Electronics", {}),
+    # a second product of row 9's store: a store's only row is never keyed by store, so
+    # without it nothing here would show the size key is per store
+    ("Olive Depot Balsamic Vinegar Glaze 8.5 oz", "Olive Depot", "Grocery", {}),
+]
+# The products the rules leave, VARIANT_COLLAPSE on (row numbers)
+_DEDUP_WANT = [{0, 1, 2}, {3}, {4}, {5, 6}, {7, 8}, {9}, {10}, {11}, {12}, {13}, {14}, {15},
+               {16}, {17}, {18, 19}, {20, 21}, {22}]
+
+
+def _dedup_engine(rows=None):
+    engine = KeywordSearchEngine()
+    engine.index(pd.DataFrame([_kw(t, s, v, i, **o)
+                               for i, (t, s, v, o) in enumerate(rows or _DEDUP_ROWS)]))
+    return engine
+
+
+def _kw_pages(engine, query="fixture", top_k=50, smap=None, sponsored=False, **knobs):
+    """Every page of /keyword_search for one query, through main.keyword_search."""
+    knobs = {"KEYWORD_DEDUP": True, "KEYWORD_FAMILY_CAP": 0, "VARIANT_COLLAPSE": True,
+             **knobs}
+    pages = []
+    with patched(cfg, knobs), patched(main, {"_keyword_engine": engine,
+                                             "sponsored_map": lambda: dict(smap or {})}):
+        page = 1
+        while True:
+            out = main.keyword_search(query=query, top_k=top_k, sponsored=sponsored, page=page)
+            pages.append(out)
+            if not out["has_next"]:
+                break
+            page += 1
+        # one past the end: an empty page, no next
+        pages.append(main.keyword_search(query=query, top_k=top_k, sponsored=sponsored,
+                                         page=page + 1))
+    return pages
+
+
+def _groups_of(results):
+    """{card catalog_index: the catalog_indexes it stands for}."""
+    return {r["catalog_index"]: {v["catalog_index"] for v in r.get("variants") or [r]}
+            for r in results}
+
+
+def test_keyword_dedup_one_card_per_product():
+    engine = _dedup_engine()
+    out = _kw_pages(engine)[0]
+    got = sorted(map(sorted, _groups_of(out["results"]).values()))
+    assert got == sorted(map(sorted, _DEDUP_WANT)), got
+    # rows vs cards: num_matched counts rows, the totals count cards
+    assert (out["num_matched"], out["total_results"], out["total_pages"]) == \
+        (len(_DEDUP_ROWS), len(_DEDUP_WANT), 1)
+    rank = [r["catalog_index"] for r in engine.search("fixture", k=50)[0]]
+    for card in out["results"]:
+        variants = card.get("variants")
+        if not variants:
+            assert "n_variants" not in card
+            continue
+        # the first-ranked row is the card and is variants[0]; the rest in rank order
+        ids = [v["catalog_index"] for v in variants]
+        assert ids[0] == card["catalog_index"] and ids == sorted(ids, key=rank.index), ids
+        assert card["n_variants"] == len(variants)
+        assert set(variants[0]) == {"catalog_index", "title", "color", "color_family",
+                                    "img_url"}
+        assert variants[0]["title"] == card["Product_title"]
+    dress = next(r for r in out["results"] if r["catalog_index"] in {0, 1, 2})
+    assert {v["color"] for v in dress["variants"]} == {"Red", "Blue", "Navy"}
+    assert all(v["color_family"] is None for v in dress["variants"])   # no column: None
+    # VARIANT_COLLAPSE off: Fashion colour variants stay apart, identical titles merge
+    off = _kw_pages(engine, VARIANT_COLLAPSE=False)[0]
+    got = sorted(map(sorted, _groups_of(off["results"]).values()))
+    assert [0, 1] in got and [2] in got and [18, 19] in got, got
+    assert off["total_results"] == len(_DEDUP_WANT) + 1
+
+
+def test_keyword_dedup_lists_only_matched_rows():
+    # the twin of row 0 does not contain the query word: it is no variant of the card
+    title, store, vertical, over = _DEDUP_ROWS[0]
+    engine = _dedup_engine([
+        (title, store, vertical, dict(over, prod_description="fixture seersucker")),
+        _DEDUP_ROWS[1]])
+    assert len(_kw_pages(engine)[0]["results"]) == 1, "one product for 'fixture'"
+    out = _kw_pages(engine, query="seersucker")[0]
+    assert [r["catalog_index"] for r in out["results"]] == [0]
+    assert "variants" not in out["results"][0] and out["total_results"] == 1
+
+
+def test_keyword_dedup_pages_count_cards():
+    engine = _dedup_engine()
+    cards = [r["catalog_index"] for r in _kw_pages(engine)[0]["results"]]
+    for k in range(1, 6):
+        pages = _kw_pages(engine, top_k=k)
+        got = [r["catalog_index"] for p in pages for r in p["results"]]
+        # pages concatenate to the one card list: no card twice, none skipped
+        assert got == cards, (k, got)
+        n_pages = -(-len(cards) // k)
+        assert len(pages) == n_pages + 1 and pages[-1]["results"] == []
+        for number, p in enumerate(pages, start=1):
+            assert p["page"] == number and p["page_size"] == k
+            assert (p["total_results"], p["total_pages"]) == (len(cards), n_pages)
+            assert p["num_matched"] == len(_DEDUP_ROWS)
+            assert p["has_prev"] == (number > 1) and p["has_next"] == (number < n_pages)
+        # every matched row is a card or a variant, exactly once
+        seen = [cid for p in pages for r in p["results"]
+                for cid in ([v["catalog_index"] for v in r["variants"]]
+                            if r.get("variants") else [r["catalog_index"]])]
+        assert sorted(seen) == list(range(len(_DEDUP_ROWS))), (k, seen)
+
+
+def test_keyword_dedup_keeps_ads_apart():
+    """safety.md: an ad is never merged with organic rows. With sponsored on, every
+    sponsored row is a card of its own on EVERY page (labelled on page 1 only), so each
+    page pages one card list; with sponsored off it is an ordinary row and merges."""
+    engine = _dedup_engine()
+    rank = [r["catalog_index"] for r in engine.search("fixture", k=50)[0]]
+    twin = max((0, 1, 2), key=rank.index)          # the dress row ranked last of its three
+    smap = {f"P{twin:02d}": {"sponsor": "Huhot", "bid": 2.0}}
+    found = engine.search_page("fixture", k=50, ad_asins=frozenset(smap))
+    cards = [r["catalog_index"] for r in found["results"]]
+    position = cards.index(twin)
+    assert position >= 1, "its organic twins rank before it"
+    for k in (position, position + 1, 1, 3, 5):
+        pages = _kw_pages(engine, top_k=k, smap=smap, sponsored=True)
+        got = [r["catalog_index"] for p in pages for r in p["results"]]
+        # page 1 fronts its ad, so compare the card SET, then each later page in order
+        assert sorted(got) == sorted(cards) and len(got) == len(cards), (k, got)
+        assert [r["catalog_index"] for p in pages[1:] for r in p["results"]] == cards[k:]
+        for number, p in enumerate(pages, start=1):
+            for r in p["results"]:
+                others = {v["catalog_index"] for v in r.get("variants") or []}
+                if r["catalog_index"] == twin:
+                    assert "variants" not in r, "the ad absorbs no organic row"
+                    assert r.get("is_sponsored", False) == (number == 1), (k, number)
+                else:
+                    assert twin not in others, "the ad is no swatch of an organic card"
+                    assert not r.get("is_sponsored")
+            assert p["total_results"] == len(_DEDUP_WANT) + 1
+        if position < k:                          # the ad is on page 1: labelled, first
+            assert pages[0]["results"][0]["catalog_index"] == twin
+    # sponsored off: the sponsored row is an ordinary row of its product
+    off = _kw_pages(engine, smap=smap, sponsored=False)[0]
+    assert sorted(map(sorted, _groups_of(off["results"]).values())) == \
+        sorted(map(sorted, _DEDUP_WANT))
+    assert not any(r.get("is_sponsored") for r in off["results"])
+
+
+def _keyword_payload_before(engine, query, top_k, sponsored, page, smap):
+    """/keyword_search as it was before 2026-12-01 (one card per catalog row)."""
+    results, num_matched, top_relevance, top_coverage = engine.search(
+        query, k=top_k, offset=(page - 1) * top_k)
+    if sponsored and page == 1:
+        results = main._boost_sponsored_keyword_rows(results, smap)
+    total_pages = max(1, -(-num_matched // top_k))
+    return {"user_query": query, "results": results, "no_match": num_matched == 0,
+            "num_matched": num_matched, "top_relevance": round(top_relevance, 4),
+            "top_coverage": round(top_coverage, 4), "page": page, "page_size": top_k,
+            "total_results": num_matched, "total_pages": total_pages,
+            "has_prev": page > 1, "has_next": page < total_pages}
+
+
+def test_keyword_dedup_off_is_the_old_payload():
+    engine = _dedup_engine()
+    smap = {"P01": {"sponsor": "Huhot", "bid": 2.0}, "P09": {"sponsor": "Depot", "bid": 1.0}}
+    for knobs in ({"KEYWORD_DEDUP": False}, {"KEYWORD_DEDUP": False, "KEYWORD_FAMILY_CAP": 3},
+                  {"KEYWORD_DEDUP": False, "VARIANT_COLLAPSE": False}):
+        for top_k, sponsored in ((5, True), (4, False), (50, True)):
+            pages = _kw_pages(engine, top_k=top_k, smap=smap, sponsored=sponsored, **knobs)
+            for number, got in enumerate(pages, start=1):
+                want = _keyword_payload_before(engine, "fixture", top_k, sponsored, number,
+                                               smap)
+                assert got == want, (knobs, top_k, number)
+                assert not any("variants" in r or "n_variants" in r for r in got["results"])
+    # a product of one row each: the dedup path serves the same payload as before
+    solo = _dedup_engine([_DEDUP_ROWS[i] for i in (3, 9, 12, 13, 14)])
+    for top_k in (1, 2, 5):
+        for number, got in enumerate(_kw_pages(solo, top_k=top_k), start=1):
+            assert got == _keyword_payload_before(solo, "fixture", top_k, False, number, {})
+    # the search() rows /unified_search reads are one per catalog row, whatever the knobs
+    with patched(cfg, {"KEYWORD_DEDUP": True}):
+        assert engine.search("fixture", k=50)[1] == len(_DEDUP_ROWS)
+        assert len(engine.search("fixture", k=50)[0]) == len(_DEDUP_ROWS)
+
+
+# Stage B: KEYWORD_FAMILY_CAP (provisional, owner sign-off pending)
+def test_family_order_caps_a_family_per_window_and_drops_nothing():
+    from app import keyword_dedup as kd
+    fams = [7] * 6 + list(range(10, 22))           # one family leads, 12 others follow
+    new = kd.family_order(fams, cap=3)
+    assert sorted(new) == list(range(len(fams))), "nothing dropped"
+    placed = [fams[i] for i in new]
+    windows = [placed[s:s + kd.FAMILY_WINDOW].count(7) for s in range(len(placed))]
+    assert max(windows) <= 3, placed
+    assert new[:3] == [0, 1, 2], "the family's best three keep their places"
+    # the rest keep their relative order; a moved card waits only as long as it must
+    assert [i for i in new if fams[i] == 7] == [0, 1, 2, 3, 4, 5]
+    # the 4th comes back as soon as the 1st leaves the window
+    assert placed.index(7, 3) == kd.FAMILY_WINDOW, placed
+    assert kd.family_order(fams, cap=0) == list(range(len(fams)))
+    # cards without a family (-1) are never held back
+    assert kd.family_order([-1] * 20, cap=1) == list(range(20))
+    # a family holding half of the first FAMILY_HEAD cards is what the query is about
+    assert kd.family_order([7] * 9 + list(range(10, 19)), cap=3) == list(range(18))
+    # a family the query names is exempt
+    assert kd.family_order(fams, cap=3, exempt=lambda f: f == 7) == list(range(len(fams)))
+    # only the first FAMILY_DEPTH cards move: the tail keeps its order
+    long = [7] * 4 + list(range(10, 10 + kd.FAMILY_DEPTH + 20))
+    assert len(kd.family_order(long, cap=3)) == kd.FAMILY_DEPTH
+    # too few others to dilute it: the held cards are placed at the end, still not dropped
+    assert sorted(kd.family_order([7] * 5 + [8, 9], cap=1)) == list(range(7))
+
+
+def test_brand_named_needs_every_brand_word():
+    from app import keyword_dedup as kd
+    from app.keyword_search import _tokenize
+    assert kd.brand_named("tp link", {"tp", "link", "router"}, _tokenize)
+    assert kd.brand_named("starbucks", set(_tokenize("starbucks coffee")), _tokenize)
+    assert not kd.brand_named("bigelow tea", set(_tokenize("green tea")), _tokenize)
+    assert not kd.brand_named("coffee over cardio", set(_tokenize("coffee beans")), _tokenize)
+    assert not kd.brand_named("the", {"the"}, _tokenize)       # a stopword names nothing
+
+
+def _family_rows(n_amazon, n_other):
+    """One brand's products ranked first (the query word twice in their text, same
+    lengths), then one product each of other brands: all Electronics smart-home items."""
+    rows = []
+    for i in range(n_amazon):
+        rows.append((f"Smart Speaker Hub Model {chr(65 + i)}x Edition", "Amazon",
+                     "Electronics", {"brand": "Amazon", "item_category": "smart_home",
+                                     "prod_description": "fixture fixture listing"}))
+    for i in range(n_other):
+        rows.append((f"Smart Plug Controller Kit {chr(65 + i)}y Series", f"Maker{i}",
+                     "Electronics", {"brand": f"Maker{i}", "item_category": "smart_home",
+                                     "prod_description": "fixture listing extra"}))
+    return rows
+
+
+def test_keyword_family_cap_through_the_endpoint():
+    engine = _dedup_engine(_family_rows(5, 11))
+    amazon = {i for i in range(5)}
+    plain = [r["catalog_index"] for r in _kw_pages(engine)[0]["results"]]
+    assert set(plain[:5]) == amazon, plain               # the case the cap is for
+    capped = [r["catalog_index"] for r in _kw_pages(engine, KEYWORD_FAMILY_CAP=3)[0]["results"]]
+    assert sorted(capped) == sorted(plain), "moved down, never dropped"
+    assert max(sum(1 for c in capped[s:s + 12] if c in amazon)
+               for s in range(len(capped))) <= 3, capped
+    # one card list whatever the page size: pages of k concatenate to it
+    for k in (1, 3, 5, 12):
+        pages = _kw_pages(engine, top_k=k, KEYWORD_FAMILY_CAP=3)
+        assert [r["catalog_index"] for p in pages for r in p["results"]] == capped, k
+        assert pages[0]["total_results"] == len(capped)
+    # a family that IS the result set (half of the first 36 cards) is not held back
+    ruling = _dedup_engine(_family_rows(9, 7))
+    assert [r["catalog_index"] for r in _kw_pages(ruling, KEYWORD_FAMILY_CAP=3)[0]["results"]] \
+        == [r["catalog_index"] for r in _kw_pages(ruling)[0]["results"]]
+    # nor one whose brand the query names ("amazon" is in no row's text: same ranking)
+    named = [r["catalog_index"] for r in
+             _kw_pages(engine, query="amazon fixture", KEYWORD_FAMILY_CAP=3)[0]["results"]]
+    assert named == [r["catalog_index"] for r in
+                     _kw_pages(engine, query="amazon fixture")[0]["results"]]
+    # with KEYWORD_DEDUP off the cap does nothing: the old payload
+    off = _kw_pages(engine, KEYWORD_DEDUP=False, KEYWORD_FAMILY_CAP=3)[0]
+    assert off == _keyword_payload_before(engine, "fixture", 50, False, 1, {})
+
+
+def test_pinned_family_order_never_moves_a_pinned_card():
+    from app import keyword_dedup as kd
+    fams = [7] * 6 + list(range(10, 22))
+    for pin in range(len(fams)):
+        pinned = [i == pin for i in range(len(fams))]
+        new = kd.pinned_family_order(fams, pinned, cap=3)
+        assert sorted(new) == list(range(len(fams))), "nothing dropped"
+        assert new[pin] == pin, (pin, new)                       # the ad keeps its place
+        # the cap holds among the others, in every window of the final list
+        placed = [fams[i] if i != pin else -1 for i in new]
+        assert max(placed[s:s + kd.FAMILY_WINDOW].count(7)
+                   for s in range(len(placed))) <= 3, (pin, placed)
+    # nothing pinned: family_order itself; cap 0: rank order
+    assert kd.pinned_family_order(fams, [False] * len(fams), 3) == kd.family_order(fams, 3)
+    assert kd.pinned_family_order(fams, [True] + [False] * 17, 0) == list(range(18))
+
+
+def test_keyword_family_cap_never_moves_an_ad():
+    """2026-12-01 review: the cap ran before page 1's ads are labelled, so it decided paid
+    placement -- the 4th-ranked row of a capped family, sponsored, fell to page 2 and lost
+    its label; an ad ranked after a capped family was lifted onto page 1 and labelled. An
+    ad now keeps its KEYWORD_DEDUP card position whatever the cap: its page, its label and
+    the place it is boosted from are the cap-0 ones, for every row as the ad."""
+    engine = _dedup_engine(_family_rows(5, 11))
+    amazon = set(range(5))
+
+    def position(cap, smap, k):
+        pages = _kw_pages(engine, top_k=k, smap=smap, sponsored=True, KEYWORD_FAMILY_CAP=cap)
+        for number, p in enumerate(pages, start=1):
+            for r in p["results"]:
+                if r["catalog_index"] == ad:
+                    return number, bool(r.get("is_sponsored"))
+        raise AssertionError("the ad is missing")
+
+    for ad in range(16):
+        smap = {f"P{ad:02d}": {"sponsor": "S", "bid": 1.0}}
+        found = {cap: [r["catalog_index"] for r in engine.search_page(
+            "fixture", k=50, family_cap=cap, ad_asins=frozenset(smap))["results"]]
+            for cap in (0, 3)}
+        assert found[3].index(ad) == found[0].index(ad), (ad, found)
+        organic = [c for c in found[3] if c != ad]
+        assert max(sum(1 for c in organic[s:s + 12] if c in amazon)
+                   for s in range(len(organic))) <= 3, (ad, found[3])
+        for k in (3, 12):
+            got = position(3, smap, k)
+            assert got == position(0, smap, k), (ad, k)
+            assert got == ((found[0].index(ad) // k) + 1, found[0].index(ad) < k), (ad, k, got)
+    # the reviewer's case: Amazon's 4th product sponsored is on page 1, labelled and first
+    smap = {"P03": {"sponsor": "Amazon", "bid": 2.0}}
+    first = _kw_pages(engine, top_k=12, smap=smap, sponsored=True, KEYWORD_FAMILY_CAP=3)[0]
+    assert first["results"][0]["catalog_index"] == 3 and first["results"][0]["is_sponsored"]
+
+
+def test_keyword_search_reads_the_sponsored_map_once():
+    """One read per request: the map reloads when data/sponsored.json changes, and two
+    reads straddling a reload labelled an organic card that had absorbed its sibling rows
+    (2026-12-01 review: a Sponsored card carrying two organic rows as swatches)."""
+    engine = _dedup_engine([_DEDUP_ROWS[i] for i in (0, 1, 2)])
+    for sponsored, want in ((True, 1), (False, 0)):
+        reads = []
+
+        def flipping():
+            reads.append(1)
+            return {} if len(reads) == 1 else {"P00": {"sponsor": "Huhot", "bid": 1.0}}
+
+        with patched(cfg, {"KEYWORD_DEDUP": True, "KEYWORD_FAMILY_CAP": 3,
+                           "VARIANT_COLLAPSE": True}), \
+                patched(main, {"_keyword_engine": engine, "sponsored_map": flipping}):
+            out = main.keyword_search(query="fixture", top_k=12, sponsored=sponsored, page=1)
+        assert len(reads) == want, (sponsored, reads)
+        assert not any(r.get("is_sponsored") and r.get("variants") for r in out["results"])
+        assert [r.get("n_variants") for r in out["results"]] == [3]
+
+
+def test_keyword_groups_are_built_once_with_the_index():
+    engine = _dedup_engine()
+    counts = engine.group_counts()
+    assert counts == {"rows": len(_DEDUP_ROWS), "products": len(_DEDUP_WANT),
+                      "products_without_style": len(_DEDUP_WANT) + 1,
+                      # only the dress has a family here: its store + Fashion + apparel
+                      # (the other rows carry no item_category)
+                      "families": 1}, counts
+    assert set(engine.index_timings) == {"bm25_s", "groups_s"}
+    # a request reads the precomputed ids: building them again is never on its path
+    from app import keyword_dedup as kd
+    with patched(kd, {"build": lambda df: (_ for _ in ()).throw(AssertionError("rebuilt"))}):
+        _kw_pages(engine, top_k=3)
+
+
+def test_keyword_groups_never_merge_across_a_model_number_slow():
+    """CAS_SLOW_TESTS=1 (+ PRODUCTS_CSV): on the real catalog, no non-Fashion product
+    group joins titles that differ in a number once pack phrases and unit quantities are
+    gone (2026-12-01 audit: 0 of 2,293 groups; the one flag was two identical titles).
+
+    By design it cannot see a number INSIDE a pack phrase (search._V_PACK_RE: "2PCS",
+    "3-Pack", "500pcs"): those are pack counts, which relation 3 merges on purpose. On
+    2026-12-01, 33 of the 2,291 multi-row non-Fashion groups differ only so (30
+    Electronics, 3 Grocery: battery 3-Pack / 4-Pack, screen protectors 3 / 5 per pack,
+    CD-R 200 / 500 pcs), including a kit sold with one or with two of an item ("Yongnuo
+    YN560-TX ... + 2PCS YN-560 IV Flash" joins the one-flash kit; the 2026-12-01 review).
+    The second check bounds them at about twice that, so a pack regex that started eating
+    model numbers would show."""
+    if os.environ.get("CAS_SLOW_TESTS") != "1":
+        _skip("set CAS_SLOW_TESTS=1 (groups the full catalog, ~20 s)")
+    import re
+    from collections import defaultdict
+    from app import keyword_dedup as kd
+    from app.search import _V_PACK_RE
+    csv = os.environ.get("PRODUCTS_CSV") or str(ROOT / "data" / "products_enriched.csv")
+    df = pd.read_csv(csv, usecols=lambda c: c in {
+        "Product_title", "store", "bsns_vrtcl_name", "brand", "item_category"},
+        dtype=str, keep_default_na=False)
+    groups = kd.build(df).with_style
+    fashion = df["bsns_vrtcl_name"].map(pt.is_fashion).to_numpy()
+    grocery = df["bsns_vrtcl_name"].str.casefold().str.startswith("grocery").to_numpy()
+    titles = df["Product_title"].tolist()
+
+    def numbers(i, packs=True):
+        text = titles[i].replace("Â", "").casefold()
+        if packs:
+            text = _V_PACK_RE.sub(" ", text)
+        if grocery[i]:
+            text = kd._QTY_RE.sub(" ", text)
+        return frozenset(re.findall(r"\d+", text))
+
+    members = defaultdict(list)
+    for i, g in enumerate(groups.tolist()):
+        if not fashion[i]:
+            members[g].append(i)
+    bad = [m for m in members.values()
+           if len(m) > 1 and len({numbers(i) for i in m}) > 1
+           and len({kd.fold_title(titles[i]) for i in m}) > 1]
+    assert not bad, [[titles[i][:60] for i in m[:3]] for m in bad[:5]]
+    # groups told apart only by a pack count: merged by design, few (33 on 2026-12-01)
+    packs = [m for m in members.values()
+             if len(m) > 1 and len({numbers(i, packs=False) for i in m}) > 1
+             and len({kd.fold_title(titles[i]) for i in m}) > 1]
+    assert len(packs) <= 66, [[titles[i][:60] for i in m[:3]] for m in packs[:12]]
+
+
+# ------------------------------------------------------------------ meal plans (2026-12-01)
+# A recipe bundle the translator planned as meals (MEAL_PLANS_ENABLED): the slots grouped
+# shared-first, the `meal_plan` field, ONE page whatever the page size, every follow-up
+# from the cached entry, /chat and /unified_search passing it on.
+PLAN_MEALS = [{"name": "Omelette", "ingredients": ["eggs", "spinach", "feta"]},
+              {"name": "Fried rice", "ingredients": ["rice", "eggs", "peas", "saffron"]},
+              {"name": "Rice bowl", "ingredients": ["rice", "spinach", "tofu"]}]
+PLAN_TERMS = ["eggs", "rice", "spinach", "feta", "peas", "tofu", "saffron"]   # interleaved
+PLAN_ROWS = {   # no product for saffron
+    "eggs": ["Large Brown Hen Shell Dozen", "Free Range Hen Dozen"],
+    "rice": ["Jasmine Rice 5 lb", "Basmati Rice 2 lb"],
+    "spinach": ["Baby Spinach 10 oz", "Organic Spinach Bunch"],
+    "feta": ["Feta Cheese Crumbles", "Greek Feta Block"],
+    "peas": ["Frozen Green Peas"],
+    "tofu": ["Extra Firm Tofu", "Silken Tofu"],
+}
+PLAN_QUERY = "ingredients for three dinners this week"
+
+
+def _grocery(title, term, score, ci):
+    return {"Product_title": title, "bsns_vrtcl_name": "Grocery", "categ_lvl2_name": "Grocery",
+            "product_type": None, "price": 3.49, "price_estimate": None, "average_rating": 4.5,
+            "rating_number": 120, "gender": None, "store": "Farm", "score": score,
+            "parent_asin": "G" + title.replace(" ", "")[:9].upper(),
+            "source_intent": term, "catalog_index": ci}
+
+
+def _plan_pool():
+    rows, ci = [], 5000
+    for t, term in enumerate(PLAN_TERMS):
+        for r, title in enumerate(PLAN_ROWS.get(term, [])):
+            rows.append(_grocery(title, term, 0.95 - 0.01 * t - 0.002 * r, ci))
+            ci += 1
+    return sorted(rows, key=lambda row: -row["score"])
+
+
+class MealFakes(Fakes):
+    """The translator answers like the real one: a plan only with the knob on."""
+
+    def __init__(self):
+        pool = _plan_pool()
+        super().__init__(bundle_type="recipe", pool=pool,
+                         scores={r["Product_title"]: 90 - i for i, r in enumerate(pool)})
+
+    def understand_query(self, q, mode=None, errors=None):
+        self.translate += 1
+        out = {"intents": list(PLAN_TERMS), "bundle_type": "recipe", "constraints": [],
+               "is_recipe": True, "query": q}
+        if cfg.MEAL_PLANS_ENABLED:
+            out["meals"] = [dict(m, ingredients=list(m["ingredients"])) for m in PLAN_MEALS]
+        return out
+
+    def search_products(self, terms, top_k=30, per_intent_quota=None, **kwargs):
+        return [dict(p) for p in self.pool if p["source_intent"] in set(terms)]
+
+
+@contextlib.contextmanager
+def meal_fakes(meals=True):
+    fakes = MealFakes()
+    knobs = dict(TYPE_AWARE_RANKING=True, SPONSORED_MIN_RERANK_SCORE=40.0, RERANK_INPUT_K=15,
+                 QUERY_GUARD_ENABLED=True, OUTFIT_BUNDLES_ENABLED=False,
+                 REJECTS_AFTER_TAIL=True, VARIANT_COLLAPSE=True, WEAK_MATCH_MIN_STRONG=0,
+                 MEAL_PLANS_ENABLED=meals)
+    page_cache.clear()
+    main.clear_degraded_pools()
+    try:
+        with patched(cfg, knobs), patched(main, fakes.patches()), patched(pt, c1_patches()):
+            yield fakes
+    finally:
+        page_cache.clear()
+        main.clear_degraded_pools()
+
+
+def _terms(out):
+    return [r["source_intent"] for r in out["results"]]
+
+
+def test_a_meal_plan_is_cached_and_served_whole_on_one_page():
+    with meal_fakes() as fakes:
+        out = search(query=PLAN_QUERY, top_k=4)
+        # shared ingredients first (first-use order), then each meal's own
+        assert _terms(out) == ["eggs", "spinach", "rice", "feta", "peas", "tofu"], _terms(out)
+        assert (out["total_results"], out["total_pages"], out["has_next"]) == (6, 1, False)
+        assert out["page_size"] == 4 and out["bundle_type"] == "recipe" and out["facets"] is None
+        plan = out["meal_plan"]
+        assert [m["name"] for m in plan["meals"]] == ["Omelette", "Fried rice", "Rice bowl"]
+        assert plan["meals"][1]["missing"] == ["saffron"]
+        assert plan["shared"] == [{"term": "eggs", "meals": [0, 1]},
+                                  {"term": "spinach", "meals": [0, 2]},
+                                  {"term": "rice", "meals": [1, 2]}]
+        # each slot keeps its options (Option tabs) and is one card
+        assert all(len(r["alternatives"]) == 1 for r in out["results"] if r["source_intent"]
+                   not in ("peas",))
+        assert (fakes.translate, fakes.rerank) == (1, 1)
+        # every follow-up comes from the cached entry: 0 LLM calls
+        again = search(query=PLAN_QUERY, top_k=4, follow_up=True)
+        bigger = search(query=PLAN_QUERY, top_k=12, follow_up=True)
+        page2 = search(query=PLAN_QUERY, top_k=4, page=2, follow_up=True)
+        sorted_ = search(query=PLAN_QUERY, top_k=4, sort="price_asc", follow_up=True)
+        assert (fakes.translate, fakes.rerank) == (1, 1)
+        assert _terms(again) == _terms(bigger) == _terms(sorted_) == _terms(out)
+        assert again["meal_plan"] == bigger["meal_plan"] == plan
+        assert page2["results"] == [] and page2["total_pages"] == 1 and not page2["has_next"]
+        # the knob sits at index 5 of the cache key, after the translator mode
+        import ast
+        (key,) = list(page_cache._store)
+        parts = ast.literal_eval(key)[1]
+        assert parts[4] == "query_expansion" and parts[5] is True, parts
+
+
+def test_the_knob_off_is_todays_page():
+    with meal_fakes(meals=False) as fakes:
+        out = search(query=PLAN_QUERY, top_k=4)
+        assert out["meal_plan"] is None and "meal_plan" in out
+        # rank order, one page of top_k: what a recipe bundle served before 2026-12-01
+        assert (out["total_results"], out["total_pages"], out["has_next"]) == (6, 2, True)
+        assert _terms(out) == ["eggs", "rice", "spinach", "feta"], _terms(out)
+        page2 = search(query=PLAN_QUERY, top_k=4, page=2, follow_up=True)
+        assert _terms(page2) == ["peas", "tofu"] and fakes.translate == 1
+        import ast
+        (key,) = list(page_cache._store)
+        off = ast.literal_eval(key)[1]
+    with meal_fakes(meals=True):
+        search(query=PLAN_QUERY, top_k=4)
+        (key,) = list(page_cache._store)
+        on = ast.literal_eval(key)[1]
+    # the two keys differ at index 5 only: every tail position the tests pin stays put
+    assert len(on) == len(off) == 13
+    assert [i for i in range(len(on)) if on[i] != off[i]] == [5], (on, off)
+
+
+def test_no_match_and_flat_payloads_carry_a_null_plan():
+    with meal_fakes() as fakes:
+        fakes.pool = []
+        out = search(query=PLAN_QUERY, top_k=4)
+        assert out["no_match"] is True and out["meal_plan"] is None
+    with app_fakes():
+        out = search()
+        assert out["meal_plan"] is None and out["total_pages"] > 1
+
+
+def test_chat_passes_the_plan_on_and_a_refine_keeps_it_whole():
+    decisions = {
+        "plan": {"action": "search", "new_topic": True, "search_query": PLAN_QUERY,
+                 "reply": "Here are three dinners.", "exclude_terms": []},
+        "drop eggs": {"action": "refine", "new_topic": False, "search_query": "",
+                      "reply": "Done.", "exclude_terms": ["eggs"]},
+    }
+
+    def interpret(message, history, last_search_query="", errors=None):
+        return dict(decisions[message])
+
+    with meal_fakes() as fakes, patched(main, {"interpret": interpret, "RERANK_ENABLED": True,
+                                               "SPONSORED_ENABLED": True}):
+        out = main.chat(main.ChatIn(message="plan", top_k=2))
+        # the panel's size never cuts a plan
+        assert len(out["results"]) == 6 and out["meal_plan"]["shared"][0]["term"] == "eggs"
+        refined = main.chat(main.ChatIn(message="drop eggs", top_k=2,
+                                        last_search_query=PLAN_QUERY))
+        assert fakes.translate == 1 and fakes.rerank == 1           # the cached pool
+        assert _terms(refined) == ["spinach", "rice", "feta", "peas", "tofu"], _terms(refined)
+        plan = refined["meal_plan"]
+        assert plan["meals"][0]["ingredients"] == ["spinach", "feta"]
+        assert plan["meals"][1] == {"name": "Fried rice",
+                                    "ingredients": ["rice", "peas", "saffron"],
+                                    "missing": ["saffron"]}
+        assert [s["term"] for s in plan["shared"]] == ["spinach", "rice"]
+        assert refined["bundle_type"] == "recipe" and refined["exclusions"] == ["eggs"]
+        # a refine that leaves ONE meal leaves no plan (two meals or none, as the
+        # translator's rule): the plain shopping list, never a "1 meals" plan (2026-12-01
+        # review); Fried rice's missing saffron alone is nothing to buy
+        decisions["all but feta"] = {"action": "refine", "new_topic": False,
+                                     "search_query": "", "reply": "Done.",
+                                     "exclude_terms": ["rice", "spinach", "peas", "tofu"]}
+        refined = main.chat(main.ChatIn(message="all but feta", top_k=2, exclusions=["eggs"],
+                                        last_search_query=PLAN_QUERY))
+        assert _terms(refined) == ["feta"] and refined["meal_plan"] is None, refined
+        assert refined["bundle_type"] == "recipe" and fakes.translate == 1
+        # a chat reply carries the field too (null: it shows no products)
+        decisions["hi"] = {"action": "reply", "new_topic": False, "search_query": "",
+                           "reply": "Hello!", "exclude_terms": []}
+        said = main.chat(main.ChatIn(message="hi", top_k=2, last_search_query=PLAN_QUERY))
+        assert said["action"] == "reply" and said["meal_plan"] is None, said
+
+
+def test_unified_search_passes_the_plan_on():
+    def route(query, engine, cas, k=10, min_coverage=0.75):
+        return {"path": "intent", "results": cas(query, k)}
+
+    with meal_fakes(), patched(main, {"_keyword_engine": object(), "hybrid_route": route}):
+        out = main.unified_search(query=PLAN_QUERY, top_k=4, min_coverage=0.75, rerank=True,
+                                  sponsored=True)
+        assert out["meal_plan"]["meals"][0]["name"] == "Omelette"
+        assert len(out["results"]) == 6
+
+    # the keyword path carries the field too, null (2026-12-01 review)
+    def keyword(query, engine, cas, k=10, min_coverage=0.75):
+        return {"path": "keyword", "results": []}
+
+    with meal_fakes(), patched(main, {"_keyword_engine": object(), "hybrid_route": keyword}):
+        out = main.unified_search(query=PLAN_QUERY, top_k=4, min_coverage=0.75, rerank=True,
+                                  sponsored=False)
+        assert out["path"] == "keyword" and "meal_plan" in out and out["meal_plan"] is None
+
 # ------------------------------------------------------------------ plain runner
 if __name__ == "__main__":
+    _PLAIN_RUNNER = True
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
-    failed = 0
+    failed = skipped = 0
     for name, fn in tests:
         try:
             fn()
             print(f"PASS  {name}")
+        except _Skipped as e:
+            skipped += 1
+            print(f"SKIP  {name}: {e}")
         except Exception as e:  # noqa: BLE001 -- report every failure, then exit non-zero
             failed += 1
             print(f"FAIL  {name}: {type(e).__name__}: {str(e)[:500]}")
-    print(f"\n{len(tests) - failed} passed, {failed} failed")
+    print(f"\n{len(tests) - failed - skipped} passed, {failed} failed, {skipped} skipped")
     sys.exit(1 if failed else 0)

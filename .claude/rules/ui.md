@@ -16,7 +16,10 @@ card, no marketplace names / marks / claims) are in CLAUDE.md ("Marketplace-styl
 detail (owner call 9, marketplace-style; the mock and spec it follows -- the audit's
 `ui_spec.md` / `ui_mock.html` -- are agent-made, NOT stakeholder-approved, and outside the repo)
 and the 2026-10-27 round's card button and department rail sections (lead decisions D3 / D4
-of that round's spec, in its session archive outside the repo; sections below).
+of that round's spec, in its session archive outside the repo; sections below), and the
+2026-12-01 round's Keyword Search and meal-plan sections (the Nov 26 "CAS Update" meeting's
+E6 and G1 / G5 asks; PENDING Sai / Niharika confirmation, uncommitted, NOT deployed to the
+App: its Streamlit pages change only after databricks/09 `stage()` -> `app_deploy()`).
 
 ## Cards (2026-10-19)
 Image on a light square, a "Sponsored" line on every ad, brand, the TITLE as the link to the
@@ -28,7 +31,17 @@ ratings, "+N colours" swatches from `variants` (a same-colour size variant count
 4 per row (2 per row at 375 px), `st.html`. Since 2026-10-27 the brand line -- and the product
 page's "Brand:" line and the cart line -- read the API's `brand` (the maker the listing names
 where the store is a chip vendor), else `store`; the Brands facet and the `store` filter read
-the same. And a "Related items" button sits under Add to cart (next section).
+the same. And a "Related items" button sits under Add to cart (next section). Since
+2026-12-01 Keyword Search cards carry `variants` too (KEYWORD_DEDUP: "Keyword Search" below),
+drawn by the same renderers ("+N options" for sizes, pack counts and other sellers' copies).
+Also since 2026-12-01: a row a device ask read from the catalog (`app/device_catalog.py`) has
+no embedding score. Left unjudged, it carries the tail note "(beyond reranked pool — catalog
+match order)", mapped to nothing like the embedding one (`friendly_reason`;
+`test_every_tail_note_is_hidden_from_shoppers` reads every `*_TAIL_REASON` in main.py), and
+Developer details shows no score line for it (no "≈ X% similar"). When the retrieved rows hold
+fewer than RERANK_INPUT_K core rows (E2's drifted pool on the App, inferred), read-in rows can
+take window seats: a judged one carries the reranker's reason and a "% match" dev line with no
+`embed` part.
 
 ## Related items button (2026-10-27; D3, the meeting's cross-sell / upsell ask)
 - ONE button opens both suggestion strips: `st.button("Related items", type="secondary",
@@ -91,7 +104,8 @@ the same. And a "Related items" button sits under Add to cart (next section).
   when unjudged, never over an empty page); numbered pager (current ±2, first/last) +
   Previous/Next.
 - Product page: Back + breadcrumb (Fashion › Women › Clothing › Dresses), image | details
-  ("Also available in" variant buttons, a Product details table without Occasion -- the
+  ("Also available in" variant buttons -- labels since 2026-12-01 from `variant_labels`,
+  "Keyword Search" below --, a Product details table without Occasion -- the
   rule-based tag misfires -- "About this item" split only on explicit separators) | buy box
   (quantity, Add to Cart outlined blue, Buy Now filled blue -- yellow / orange before
   2026-10-26 --, "Demo store: no checkout or payment."; no stock, delivery or seller lines);
@@ -144,12 +158,118 @@ the same. And a "Related items" button sits under Add to cart (next section).
   each of those had returned "No products match these filters"); the active shortcut always
   stays; before any search all seven stay (they set the next search's scope). The per-gender
   part goes beyond D4's "hide when empty": lead sign-off pending; revert = one line in
-  `subnav()` (ui_common.py:1318).
+  `subnav()` (ui_common.py:1510 since 2026-12-01, 1318 before: the `have_g` test).
 - Owner questions: the per-gender gating; keeping ticks on a department click that does not
   move the focus; the Dietary hint as a tooltip, not a caption; the note wording; the watch
   gift's `primary_department` flips with the intents (Electronics 52% on one intent set,
   Fashion 88% on another), and ticking Category "Watches" there drops the 112 Fashion
   wristwatches; a picked Fabric value the pool lacks shows its raw key ("linen").
+
+## Keyword Search (2026-12-01; the Nov 26 meeting's E6: "repeat should not be there")
+- The API pages one card per product (`app/keyword_dedup.py`; knobs in `app/config.py`, read
+  per request: `KEYWORD_DEDUP`, default true; `KEYWORD_FAMILY_CAP`, default 3, provisional: at
+  most 3 cards of one family in any 12 consecutive cards of the first 144, an excess card moved
+  down, never out; CLAUDE.md). The page adds no control: the card's other listings ride as
+  `variants`, drawn by the shared renderers -- "+N colours" / "+N options" on the card, "Also
+  available in" buttons (keys `variant_keyword_<cid>`) on the product page. No "more like this"
+  link, no caption for the family cap. Ads (sponsored on): an ad row never merges, so it is
+  always its own card; "Sponsored" (and moved first) on page 1 only. On pages 2+ it shows
+  unlabelled in its organic place; where its product has other matched listings, those sit on
+  another card, so the shopper sees that product twice -- kept by design so every page pages
+  one card list (CLAUDE.md Architecture 7; owner question). Still no rail, sort or sub-nav on
+  this page.
+- Captions (`pages/keyword_search.py`): the totals now count PRODUCTS and `num_matched` still
+  counts listings, so "**N** products contain these keywords." shows only when the API sends
+  no total (an older API that pages nothing); with Developer details on, the dev caption adds
+  " · N matching listings shown as M products" when listings exceed products. Before, the
+  shopper caption showed whenever `num_matched` > `total_results`.
+- "Also available in" labels (`ui_common.variant_labels`, every surface): a variant with a
+  colour shows its colour, as before. The colourless variants are compared word by word from
+  the start (case-folded): each shows its title from the first word where they differ, an
+  unmatched trailing ")" dropped ("16.9 oz (Pack of 2)" / "25.4 oz (Pack of 2)", jeans "32" /
+  "34"); a title the others extend keeps the last shared word ("Bottle" / "Bottle, Pack of
+  3"); a lone colourless variant, identical titles and titles differing only by punctuation or
+  case keep the title cut to 40 chars, as before (numbered "(1)" / "(2)" only where the cut
+  texts are equal). Why: Grocery sizes, pack counts and other sellers' copies differ only past
+  the 40th character, so title[:40] gave every button one text. Measured offline (real
+  catalog, Keyword Search pages 1-3, 60 queries, cap 3): labels changed on 5 of 95 cards with
+  variants. Colourless Fashion variants that VARIANT_COLLAPSE merges on AI Search and the
+  Assistant (the jeans pair is one) get the new labels too: unmeasured there.
+- Tests: `test_keyword_cards_draw_their_variants_and_no_listing_caption` (the real
+  `main.keyword_search` payload over a 4-row index, KEYWORD_DEDUP, KEYWORD_FAMILY_CAP 3 and
+  VARIANT_COLLAPSE on: "+2 colours", no shopper caption, the dev caption, the variant buttons),
+  `test_variant_labels_tell_sizes_and_copies_apart`; `test_keyword_search_pagination` keeps
+  the match caption for an API without totals.
+- REVERT: `KEYWORD_DEDUP=false` (the old payload byte for byte, no `variants`); the caption
+  rule and `variant_labels` are UI code: git revert. Owner: identical-title copies from other
+  sellers still read "(1)" / "(2)" (`variants` carries no store); the cap's trade-off and the
+  unlabelled ad repeats (CLAUDE.md).
+
+## Meal plans (2026-12-01; the Nov 26 meeting's G1 / G5: "top three meals ... use and cross use")
+- Where: AI Search and the Shopping Assistant panel call `ui_common.render_meal_plan` (Keyword
+  Search never: it has no bundles). Only for `bundle_type` "recipe" with a usable `meal_plan`
+  (`meal_plan_view`: 2+ meals, each with a name and an ingredient or a missing one); an older
+  API, a null, malformed or one-meal plan gets the "🧺 Shopping list" exactly as before (one
+  grid; on AI Search the pager). The API serves a plan whole on page 1 (total_pages 1) and
+  never cuts it to the Assistant's page size, and the UI draws no pager for a plan whatever
+  `total_pages` says. On AI Search the results bar above it reads "1–N of N results for “q”"
+  (N = the plan's slots; no sort pill: a bundle is not flat).
+- Layout, top to bottom: heading "🍽️ Meal plan" (Assistant: "🍽️ Meal plan (n)", n = cards);
+  `meal_plan_blurb` ("3 meals from one shopping list. Ingredients two or more meals use are
+  listed once, under “Shared across your meals”: buy them once.", or only the first sentence
+  when no shared ingredient has a slot on the page); on AI Search "What we searched for" only
+  with Developer details (the overview names every ingredient), then the constraint caption as
+  before (the Assistant keeps both in its Developer details caption); the overview box
+  (`cas-meal-plan`: one row per meal, `cas-meal-row`, the name in bold, its ingredients joined
+  by " · ", a shared one as a chip "eggs · 2 meals" (`cas-meal-chip`), one the store lacks
+  greyed "x (not found)" (`cas-meal-missing`)); "Shared across your meals (buy once)": each
+  shared slot ONCE, its card captioned "Used in: A · B"; then per meal its name as a heading,
+  the caption "Also uses, from the shared list: ...", its own slots (or "Everything for this
+  meal is in the shared list." when it has no own slot, uses a shared one and lacks nothing)
+  and "Not found in this store: ..."; last "Also on your list" for a slot no meal names (none,
+  by the API's construction). Every plan card names its ingredient ("🧺 **eggs**",
+  "— 2 brands to choose from" with Option tabs): the title may not say it.
+- Order and grouping: every section draws its slots in the API's `results` order
+  (`meal_plan.order`: shared in first-use order, then each meal's own in its ingredient order;
+  within a group a slot the reranker rejected last); the UI never re-sorts them. The UI
+  derives the shared set itself from the meals' lists, by meal INDEX, counting only terms with
+  a slot on the page (the API's `shared` is not read); two meals of one name read "Smoothie
+  bowl" / "Smoothie bowl (2)".
+- Keys: one grid per section, key_ns `meal_s`, `meal<i>` (0-based: `meal0` is the first
+  meal), `meal_x` (Assistant `chatpanel_meal_s` ...), so a card is `grid_meal1_<cid>` /
+  `related_meal1_<cid>`: no widget key repeats, Back lands on the card, Related items per card
+  while "Product recommendations" is on.
+- Look: five classes (`cas-meal-plan`, `cas-meal-row`, `cas-meal-chip`, `cas-meal-missing`,
+  `cas-meal-h`: 17px bold section headings, its own class, so the product page's `.cas-h3`
+  keeps its one rule), SKIN tokens only (`--cas-text`, `--cas-text-2`, `--cas-divider`,
+  `--cas-page`, `--cas-pill-bg`, `--cas-border`), no new token, no fixed width;
+  `overflow-wrap:anywhere` on the heading, row and chip, the chip `max-width:100%` (a long
+  unbroken model word at 375 px: inferred, no browser). Copy: the `MEAL_PLAN_UI` constants.
+- Escaping: meal names and ingredient terms are model text (screened server-side by the query
+  guard): `esc` in the overview and headings (`st.html`), `escape_md` in every caption ("Used
+  in", "Also uses", "Not found") and in a card's ingredient line.
+- Tests (test_ui, AppTest + fake HTTP, synthetic plans):
+  `test_a_meal_plan_renders_its_sections_and_each_slot_once`,
+  `test_meal_names_and_ingredients_are_inert_in_every_sink` (EVIL meal name, shared, unshared
+  and missing terms; AI Search and the Assistant),
+  `test_the_assistant_panel_shows_the_plan_whole`,
+  `test_each_section_follows_the_api_slot_order`, `test_two_meals_of_one_name_still_share`,
+  `test_the_blurb_names_the_shared_section_only_when_there_is_one` (and a one-meal refine on
+  the Assistant: the Shopping list, never "1 meals"), `test_meal_css_is_its_own_and_wraps`,
+  `test_a_bundle_without_a_usable_plan_renders_as_before`,
+  `test_meal_plan_view_and_overview_are_pure`.
+- Live (Groq qwen3.8-27b, gte-small, memo off, RERANK_INPUT_K 15, 1 sample each, never drawn
+  in the UI; G1 / G5 first translator-only, then the pre-call app-path run with the same
+  intents, Groq's seed): G1 and G5 3 meals each; "what groceries do I need for a week of
+  healthy lunches" 3 meals, 4 shared, 21 slots on 1 page, 7 of 21 slot primaries unjudged;
+  its first card (shared section) was a non-food Electronics eye-pad listing, the cucumber
+  slot's primary (a row the reranker left out reads as unjudged), with two real cucumbers as
+  its Option tabs (read from the payload and a 0-LLM replay; CLAUDE.md owner questions).
+- REVERT: `MEAL_PLANS_ENABLED=false` (`meal_plan` always null: the Shopping list as before);
+  the UI code: git revert. Owner: the Assistant heading counts cards, not meals; each meal's
+  section shows only its own slots (the shared ones named in a caption: a meal's full set
+  needs a scroll up); an "Add all to cart" button; items the reply listed in no meal are
+  dropped, not shown under "Also on your list".
 
 ## Palette (2026-10-26: eBay-style, colours only)
 Sai: "looks too much Amazon, use eBay color grading but don't change anything else". Source:
@@ -228,6 +348,16 @@ Never eBay's (or Amazon's) name, logo, four-colour wordmark, marks or Market San
   / 1280 px, where the Related jump lands under the sticky band (132 / 72 px), the Assistant's
   stick-to-bottom container with the late scroll, Back from a Related open, the note's
   spacing, and the rail sections on screen.
+- 2026-12-01 round (meal plans, Keyword Search variants and captions, `variant_labels`, the
+  catalog tail note): NOT browser-checked at all, and no headless capture. Offline only:
+  test_ui 86 (74 + 9 meal-plan, 2 keyword, 1 tail-note tests; AppTest + fake HTTP). The meal
+  tests draw synthetic plans: no real model's plan has been drawn on screen (the live meal
+  checks ran `app.main.search` in-process). Unchecked: the overview box, chips and greyed
+  "not found" items at 375 / 800 / 1280 px (the `overflow-wrap` fix is inferred), the section
+  headings' spacing, the stacked per-meal grids and captions, a card's ingredient and "Used
+  in" lines above Option tabs, Back and Related items from a meal card under the sticky band,
+  a long plan in the Assistant's stick-to-bottom container, and on Keyword Search the
+  "+N options" row and the "Also available in" labels.
 - Before a demo: one manual pass on the FINAL build in a VISIBLE browser (CLAUDE.md, Gotchas:
   Streamlit 1.58).
 - Browser automation: after an eval-driven reload the first synthetic Search submit or Enter

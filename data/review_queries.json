@@ -1,0 +1,161 @@
+[
+  {
+    "query": "Suggest something comfortable for a long flight that still looks presentable when I arrive.",
+    "group": "review",
+    "_context": "F5: (2026-11-19 App review, CLAUDE.md Decisions: Review fixes) clothes to travel in that still look put together: joggers, stretch or ponte trousers, knit blazers, wrap cardigans, wrinkle-resistant tops, slip-on shoes. Wrong in the top 4: neck pillows, headphones, luggage. Pages 2+ are unjudged at RERANK_INPUT_K 15 (owner question): judged share is reported, never failed.",
+    "types": [
+      "apparel",
+      "footwear"
+    ],
+    "bundle": null,
+    "vertical_in": [
+      "fashion"
+    ]
+  },
+  {
+    "query": "Find me a summer dress that isn't floral, isn't too short, and is suitable for a brunch date.",
+    "group": "review",
+    "_context": "F7: a women's summer dress, solid or a non-floral print, midi / knee / maxi length. Wrong on pages 1-2 (component_bad, items_bad / items_bad_top24): a title saying floral, flower (not 'flower girl', a kids' dress app/exclusions.py also leaves alone), botanical, blossom, daisy, ditsy, hibiscus, sunflower, roses, rose print, mini or micro (app/exclusions.py drops those rows; this checks that it held on the App). Limit (Nov 26 call): a print only the IMAGE shows is invisible to every text ruler: look at the eyeball strip (every card of pages 1-2 with its picture) and the scorer's print_titles list.",
+    "types": [
+      "apparel"
+    ],
+    "bundle": null,
+    "vertical_in": [
+      "fashion"
+    ],
+    "gender": "women",
+    "component_bad": "\\b(florals?|flowers?(?![\\s-]+girls?)|flowered|flowery|botanicals?|blossoms?|dais(y|ies)|ditsy|hibiscus|sunflowers?|roses|rose[\\s-]+prints?|minis?|micro)\\b",
+    "component_good": "\\bdress(es)?\\b"
+  },
+  {
+    "query": "I need ingredients to prepare a quick, healthy breakfast that takes less than 15 minutes.",
+    "group": "review",
+    "_context": "G1: the regex routes 'ingredients' to RECIPE_PROMPT (detect_bundle_type -> recipe, measured 2026-12-01). A recipe bundle of grocery ingredients for quick breakfasts (oats, yogurt, berries, eggs, whole-grain bread, nut butter, bananas); with the meals feature (MEAL_PLANS_ENABLED, the `meal_plan` field), 2-3 named breakfasts, each showing at least one product (n_meals counts meals with a product, meals_empty the named meals with none; blank = a tree without the field: SKIP). A meal plan is served whole on page 1, so the bad-item, vertical and repeat rulers read every slot (items_bad_top24, vertical_top24, dup_exact_top24). Wrong: 'Query understanding is temporarily unavailable' (the pre-fix App), kitchen equipment.",
+    "types": null,
+    "bundle": "recipe",
+    "vertical_in": [
+      "grocery"
+    ],
+    "component_bad": "\\b(blenders?|skillets?|frying pans?|toasters?|kettles?|coffee makers?|waffle makers?|mugs?)\\b"
+  },
+  {
+    "query": "Find groceries that I can use to prepare three different meals without wasting ingredients.",
+    "group": "review",
+    "_context": "G5: routed to RECIPE_PROMPT ('ingredients'); its 2026-11-19 text asks for up to three simple dishes sharing ingredients. A recipe bundle of staple ingredients; with the meals feature (MEAL_PLANS_ENABLED, the `meal_plan` field), exactly 3 named meals each showing a product and at least one ingredient two of them share (n_meals, meals_empty, meals_shared; the plan is served whole on page 1, so the rulers read every slot) (Niharika, Nov 26: 'top three meals and by each meal what is the combination of products that you can use and cross use'). Wrong: the fallback notice (the pre-fix App), frozen ready meals instead of ingredients.",
+    "types": null,
+    "bundle": "recipe",
+    "vertical_in": [
+      "grocery"
+    ],
+    "component_bad": "\\b(frozen (meals?|dinners?|entrees?)|tv dinners?|meal kits?)\\b"
+  },
+  {
+    "query": "I need a smartphone with a great camera and battery life for travelling, but I don't want a flagship-priced phone.",
+    "group": "review",
+    "_context": "E2: a mid-range smartphone. Phone handsets first (device_role.is_core: 61 core phone rows in the enriched catalog, all Electronics, 12 with a listed price -- 8 under $300, 2 at $300-600, 2 at $600 or more -- measured 2026-12-01 on the tree with the E2 taxonomy fix, so 'not flagship-priced' is not checkable by price). Wrong (the Nov 26 App page): digital cameras, camera batteries, tripods, security cameras -- on page 2 too (core_top24: the 2026-12-01 local live run showed 12 phones on page 1, then after the 15th phone a tablet, a document camera, an IP camera and digital cameras, core_top24 0.625, before the page-2 fill; with the fill, the same day's live run read 24 of 24 phones, core_top24 1.00, one sample). The device_gate column says what the device gate did: acted:normal / acted:drifted (topped_up = core rows the catalog top-up read in) or dropped:minority_pool / dropped:no_core_rows (the ask was not acted on: the page fails).",
+    "types": null,
+    "bundle": null,
+    "core": "phone",
+    "vertical_in": [
+      "electronics"
+    ],
+    "component_bad": "\\b(digital cameras?|camcorders?|dslr|mirrorless|point and shoot|action cameras?|security cameras?|surveillance cameras?|dash cams?|tripods?|battery (packs? )?for (canon|nikon|sony|panasonic|fujifilm|olympus|gopro)|en-el\\d+\\w*|lp-e\\d+\\w*|nb-\\d+l\\w*)\\b"
+  },
+  {
+    "query": "Suggest smart home devices that can help me automate lighting and control appliances using my phone.",
+    "group": "review",
+    "_context": "E6: smart plugs, smart bulbs and light strips, smart switches and dimmers, hubs, smart power strips (component_good: 'smart', then only lighting / Wi-Fi words such as LED, colour, wake-up, then the device noun: a 'Smart LED Color Bulb' and a 'Smart Wake Up Light' count, a 'Smart LED TV' or a 'Smart Managed Switch' does not; a title naming a TV, an antenna or a network port never counts: keyword-stuffed 'Indoor Smart Switch Amplifier' antennas and 'Gigabit Smart Switch' routers). Wrong: plain power supplies, USB hubs, cables, UPS units, replacement remotes (the Nov 19 review's own example: a Smartparts power-supply cord from the unjudged tail; 1 such card on page 1 is a KNOWN residual while RERANK_INPUT_K is 15, owner question: 30 on the App), and a page that repeats one product family (Nov 26: keyword search 'the same thing repeated'; measured locally 2026-12-01 on keyword search: 6 Echo Dot cards in its first 12 with KEYWORD_DEDUP off, 3 with KEYWORD_DEDUP and KEYWORD_FAMILY_CAP 3). Pages 2+ are unjudged at RERANK_INPUT_K 15 (owner question).",
+    "types": null,
+    "bundle": null,
+    "vertical_in": [
+      "electronics"
+    ],
+    "component_good": "^(?!.*\\b(antennas?|tvs?|hdtv|televisions?|gigabit|ethernet|coaxial|pigtail|\\d+[\\s-]?ports?)\\b).*?\\b(smart([\\s-](wi-?fi|led|colou?r|home|wake[\\s-]?up|dimmable|outdoor|indoor|mini|rgbw?|white|bluetooth|plug[\\s-]?in|in[\\s-]?wall|wall))*[\\s-](plugs?|bulbs?|lights?|light bulbs?|light switch(es)?|switch(es)?|dimmers?|outlets?|power strips?|hubs?|light strips?)|wi-?fi (smart )?(plugs?|bulbs?|light switch(es)?|switch(es)?|outlets?|power strips?)|light switch(es)?|dimmer switch(es)?|light strips?|homekit|zigbee|z-?wave)\\b",
+    "component_bad": "\\b(power supply|power supplies|usb hubs?|hdmi|cables?|ups|replacement)\\b"
+  },
+  {
+    "query": "gift for a vintage watch collector",
+    "group": "meeting",
+    "_context": "M1: the Oct 27 meeting query (owner call D1: the watch itself is the gift; the same row is in data/page_type_queries.json, group 'device'). Watches lead page 1 (core_top4, first_core) and fill at least 9 of its 12 cards (core_top12: the Oct 27 page showed boxes, winders and cleaners; D1 reserves 3 window seats for add-ons); no tool, repair or cleaning kit on page 1. Live qwen3.8-27b 2026-10-30: 12 of 12 watches; never run on Databricks.",
+    "types": null,
+    "bundle": null,
+    "core": "watch",
+    "context_none_of": [
+      "repair kit",
+      "tool kit",
+      "cleaning kit",
+      "cleaner",
+      "polishing cloth"
+    ]
+  },
+  {
+    "query": "black dress",
+    "group": "meeting",
+    "_context": "M2: an Oct 27 meeting query (eval/check_determinism.py MEETING_QUERIES). Women's black dresses. Wrong: belts, shoes, kids' dresses, dresses of another colour, the same dress repeated as separate cards.",
+    "types": [
+      "apparel"
+    ],
+    "bundle": null,
+    "vertical_in": [
+      "fashion"
+    ],
+    "gender": "women",
+    "context_any_of": [
+      "black"
+    ],
+    "component_good": "\\bdress(es)?\\b"
+  },
+  {
+    "query": "power bank for camping",
+    "group": "meeting",
+    "_context": "M3: an Oct 27 meeting query = Electronics battery e12. Power banks, solar chargers, portable power stations. KNOWN residual (CLAUDE.md Open work: e12 page-1 lenient 0.75 -> 0.33, 'rugged waterproof' took 9 of 15 window seats; the seat cap is deferred D6): a failure of its page-quality bars (context fit, vertical) is reported as KNOWN, not new; a fallback, a page-2 LLM call or a repeated card still FAILs.",
+    "types": null,
+    "bundle": null,
+    "vertical_in": [
+      "electronics"
+    ],
+    "context_any_of": [
+      "power bank",
+      "powerbank",
+      "portable charger",
+      "solar charger",
+      "power station",
+      "battery pack",
+      "battery bank"
+    ]
+  },
+  {
+    "query": "floral summer dress",
+    "group": "guard",
+    "_context": "X-F7: do-no-harm for the stated-exclusion fix: no negation, so nothing is excluded (exclusions.requested -> empty, measured 2026-12-01) and floral dresses still lead.",
+    "types": [
+      "apparel"
+    ],
+    "bundle": null,
+    "vertical_in": [
+      "fashion"
+    ],
+    "gender": "women",
+    "context_any_of": [
+      "floral",
+      "flower",
+      "botanical",
+      "blossom",
+      "daisy",
+      "hibiscus",
+      "sunflower",
+      "rose"
+    ]
+  },
+  {
+    "query": "electrolyte tablets",
+    "group": "guard",
+    "_context": "X-E2: do-no-harm for the device-drift top-up: the reader reads a tablet ask (device_role.requested_device, measured 2026-12-01) but the pool is Grocery (173 electrolyte rows, complex bank cross-17), so no top-up, no device ordering and no tablet computer (core_target 0). Measured offline 2026-12-01 (gte-small, fake translator and reranker): device_gate dropped:minority_pool, topped_up 0, core_top12 0.",
+    "types": null,
+    "bundle": null,
+    "core": "tablet",
+    "vertical_in": [
+      "grocery"
+    ]
+  }
+]
